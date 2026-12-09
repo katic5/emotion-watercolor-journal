@@ -868,11 +868,16 @@ function simulateSpectralLayer(
   return { canvas: finalCanvas, sprites };
 }
 
+export interface PrepareRenderOptions {
+  readonly highResExport?: boolean;
+}
+
 export function prepareRenderResources(
   plan: CompositionPlan,
   logicalWidth: number,
   logicalHeight: number,
-  dpr: number
+  dpr: number,
+  options?: PrepareRenderOptions
 ): RenderResources {
   const regionMap = new Map<string, HTMLCanvasElement>();
   if (typeof document === 'undefined') {
@@ -887,9 +892,12 @@ export function prepareRenderResources(
     };
   }
 
-  // Balanced 440px optical simulation resolution -> blazing ~35ms build even for full edge-to-edge washes!
+  // Real-time interactive painting uses a fast 460px optical simulation buffer (~35ms);
+  // print-grade PNG & dated postcard exports raise the Kubelka-Munk simulation cap to 1120px!
+  const highRes = Boolean(options?.highResExport);
+  const simCap = highRes ? 1120 : 460;
   const aspect = logicalWidth / Math.max(1, logicalHeight);
-  const maxSimSide = Math.min(460, Math.max(220, Math.round(Math.max(logicalWidth, logicalHeight))));
+  const maxSimSide = Math.min(simCap, Math.max(220, Math.round(Math.max(logicalWidth, logicalHeight))));
   const simW = aspect >= 1 ? maxSimSide : Math.max(120, Math.round(maxSimSide * aspect));
   const simH = aspect >= 1 ? Math.max(120, Math.round(maxSimSide / aspect)) : maxSimSide;
   const simMinDim = Math.min(simW, simH);
@@ -905,11 +913,11 @@ export function prepareRenderResources(
     paperField,
     grainScale,
     plan.fracture,
-    true
+    !highRes
   );
 
-  // Per-region isolated optical canvases for instant explorable spotlighting
-  if (plan.regions.length > 1) {
+  // Per-region isolated optical canvases for instant explorable spotlighting (skipped on static exports)
+  if (!highRes && plan.regions.length > 1) {
     for (const region of plan.regions) {
       const rWashes = plan.flatWashes.filter((w) => w.regionId === region.id);
       const rBlooms = plan.blooms.filter((b) => b.regionId === region.id);

@@ -5,8 +5,9 @@ import type {
   EmotionId,
   ExperientialState,
 } from '../emotion/types';
-import { analyzeJournal } from '../emotion/analyzer';
+import { analyzeJournal, appendReflectionLayer } from '../emotion/analyzer';
 import { EXAMPLE_DAYS } from '../emotion/examples';
+import { analyzeJournalWithGemini } from '../emotion/llm';
 import {
   exportPaintingDataUrl,
   exportPostcardDataUrl,
@@ -22,16 +23,21 @@ import {
 } from '../painter/index';
 import { renderMonthCalendar } from './calendar';
 import {
+  clearAiApiKey,
   clearDraft,
   exportEntriesBackupJson,
   importEntriesBackupJson,
+  loadAiSettings,
   loadDraft,
   loadEntries,
   removeJournalEntry,
+  saveAiSettings,
   saveDraft,
   saveJournalEntry,
+  updateEntryReflection,
   updateEntryTextureSeed,
   updateEntryTitle,
+  type AiListeningSettings,
   type JournalEntry,
 } from './storage';
 import { createVoiceController, isVoiceInputSupported, type VoiceController } from './voice';
@@ -63,6 +69,33 @@ const TONE_SHIFT_CHOICES: ReadonlyArray<{ id: ToneShift; label: string }> = [
   { id: 'more-complicated', label: 'More complicated' },
 ];
 
+interface FeelingOption {
+  id: string;
+  label: string;
+  feeling?: ExperientialState;
+  note?: string;
+}
+
+const MOMENT_FEELING_OPTIONS: ReadonlyArray<FeelingOption> = [
+  { id: 'proud', label: 'Proud', feeling: 'pride' },
+  { id: 'loved', label: 'Loved', feeling: 'tenderness' },
+  { id: 'relieved', label: 'Relieved', feeling: 'relief' },
+  { id: 'grieving', label: 'Grieving', feeling: 'grief' },
+  { id: 'nostalgic', label: 'Nostalgic', note: 'nostalgic' },
+  { id: 'angry', label: 'Angry', feeling: 'anger' },
+  { id: 'anxious', label: 'Anxious', feeling: 'tension' },
+  { id: 'steady', label: 'Quietly steady', feeling: 'contentment' },
+];
+
+const CLARIFIER_FEELING_OPTIONS: ReadonlyArray<FeelingOption> = [
+  { id: 'ordinary', label: 'Quietly ordinary', feeling: 'contentment', note: 'quietly ordinary' },
+  { id: 'heavy', label: 'Heavy underneath', feeling: 'overwhelm', note: 'something heavier underneath' },
+  { id: 'proud', label: 'Proud', feeling: 'pride' },
+  { id: 'tender', label: 'Tender', feeling: 'tenderness' },
+  { id: 'relieved', label: 'Relieved', feeling: 'relief' },
+  { id: 'restless', label: 'Restless', feeling: 'tension' },
+];
+
 const SHORT_LABEL_STOPWORDS = new Set([
   'of',
   'the',
@@ -82,108 +115,6 @@ const SHORT_LABEL_STOPWORDS = new Set([
   'into',
   'from',
 ]);
-
-function getGreetingForHour(hour: number): string {
-  if (hour < 12) {
-    return 'Good morning.';
-  }
-  if (hour < 17) {
-    return 'Good afternoon.';
-  }
-  return 'Good evening.';
-}
-
-function formatLongDate(date: Date): string {
-  return new Intl.DateTimeFormat(undefined, {
-    weekday: 'long',
-    month: 'long',
-    day: 'numeric',
-  }).format(date);
-}
-
-function formatIsoDate(date: Date): string {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
-
-function formatArchiveDate(isoString: string): string {
-  const parsed = new Date(isoString);
-  if (Number.isNaN(parsed.getTime())) {
-    return '';
-  }
-  const now = new Date();
-  const sameYear = parsed.getFullYear() === now.getFullYear();
-  return new Intl.DateTimeFormat(
-    undefined,
-    sameYear
-      ? { month: 'long', day: 'numeric' }
-      : { month: 'short', day: 'numeric', year: 'numeric' },
-  ).format(parsed);
-}
-
-function formatPostcardDate(isoString: string): string {
-  const parsed = new Date(isoString);
-  if (Number.isNaN(parsed.getTime())) {
-    return formatLongDate(new Date());
-  }
-  return new Intl.DateTimeFormat(undefined, {
-    month: 'long',
-    day: 'numeric',
-    year: 'numeric',
-  }).format(parsed);
-}
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  );
-}
-
-function slugifyFilename(title: string): string {
-  const cleaned = title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return cleaned || 'emotion-painting';
-}
-
-function toAmbientTint(color: string, alpha: number): string {
-  const trimmed = color.trim();
-  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(trimmed);
-  if (!hexMatch) {
-    return trimmed;
-  }
-  let hex = hexMatch[1];
-  if (hex.length === 3) {
-    hex = hex
-      .split('')
-      .map((ch) => ch + ch)
-      .join('');
-  }
-  const r = parseInt(hex.slice(0, 2), 16);
-  const g = parseInt(hex.slice(2, 4), 16);
-  const b = parseInt(hex.slice(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-}
-
-function extractAmbientColors(analysis: EmotionAnalysis): [string, string] {
-  const [leftHex, rightHex] = getEmotionAmbientColors(analysis);
-  return [toAmbientTint(leftHex, 0.56), toAmbientTint(rightHex, 0.46)];
-}
-
-function getRegionAccentCssColor(emotion: EmotionId, pigmentId?: PigmentId): string {
-  if (pigmentId) {
-    const pigment = getPigment(pigmentId);
-    if (pigment) {
-      return `rgb(${pigment.previewRgb.r}, ${pigment.previewRgb.g}, ${pigment.previewRgb.b})`;
-    }
-  }
-  return getEmotionSwatchColor(emotion);
-}
 
 const MOTIF_SHORT_LABELS: Readonly<Record<string, string>> = {
   'work-rhythm': 'Work',
@@ -248,6 +179,106 @@ const STATE_SHORT_LABELS: Readonly<Record<ExperientialState, string>> = {
   stillness: 'Stillness',
 };
 
+function getGreetingForHour(hour: number): string {
+  if (hour < 12) {
+    return 'Good morning.';
+  }
+  if (hour < 17) {
+    return 'Good afternoon.';
+  }
+  return 'Good evening.';
+}
+
+function formatLongDate(date: Date): string {
+  return new Intl.DateTimeFormat(undefined, {
+    weekday: 'long',
+    month: 'long',
+    day: 'numeric',
+  }).format(date);
+}
+
+function formatIsoDate(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function formatArchiveDate(isoString: string): string {
+  const parsed = new Date(isoString);
+  if (Number.isNaN(parsed.getTime())) {
+    return '';
+  }
+  const now = new Date();
+  const sameYear = parsed.getFullYear() === now.getFullYear();
+  return new Intl.DateTimeFormat(
+    undefined,
+    sameYear
+      ? { month: 'long', day: 'numeric' }
+      : { month: 'short', day: 'numeric', year: 'numeric' },
+  ).format(parsed);
+}
+
+function formatPostcardDate(isoString: string): string {
+  const parsed = new Date(isoString);
+  const target = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'long',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(target);
+}
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
+function slugifyFilename(title: string): string {
+  const cleaned = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return cleaned || 'emotion-painting';
+}
+
+function toAmbientTint(color: string, alpha: number): string {
+  const trimmed = color.trim();
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(trimmed);
+  if (!hexMatch) {
+    return trimmed;
+  }
+  let hex = hexMatch[1];
+  if (hex.length === 3) {
+    hex = hex
+      .split('')
+      .map((ch) => ch + ch)
+      .join('');
+  }
+  const r = parseInt(hex.slice(0, 2), 16);
+  const g = parseInt(hex.slice(2, 4), 16);
+  const b = parseInt(hex.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function extractAmbientColors(analysis: EmotionAnalysis): [string, string] {
+  const [leftHex, rightHex] = getEmotionAmbientColors(analysis);
+  return [toAmbientTint(leftHex, 0.56), toAmbientTint(rightHex, 0.46)];
+}
+
+function getRegionAccentCssColor(emotion: EmotionId, pigmentId?: PigmentId): string {
+  if (pigmentId) {
+    const pigment = getPigment(pigmentId);
+    if (pigment) {
+      return `rgb(${pigment.previewRgb.r}, ${pigment.previewRgb.g}, ${pigment.previewRgb.b})`;
+    }
+  }
+  return getEmotionSwatchColor(emotion);
+}
+
 function formatPrimaryFeelingLabel(analysis: EmotionAnalysis): string {
   if (analysis.primaryState && EXPERIENTIAL_STATE_LABELS[analysis.primaryState]) {
     return EXPERIENTIAL_STATE_LABELS[analysis.primaryState];
@@ -259,8 +290,15 @@ function formatPrimaryFeelingLabel(analysis: EmotionAnalysis): string {
   return analysis.emotions[0]?.label ?? 'Reflection';
 }
 
-function makeShortGuideLabel(region: PaintedRegion, usedLabels: Set<string>): string {
+function makeShortGuideLabel(
+  region: PaintedRegion,
+  isReflectionLayer: boolean,
+  usedLabels: Set<string>,
+): string {
   const candidates: string[] = [];
+  if (isReflectionLayer) {
+    candidates.push('Reflection');
+  }
   if (region.motif && MOTIF_SHORT_LABELS[region.motif]) {
     candidates.push(MOTIF_SHORT_LABELS[region.motif]);
   }
@@ -342,6 +380,17 @@ function formatSnippetPreview(text: string, maxChars = 92): string {
   return `${cut || collapsed.slice(0, maxChars)}...`;
 }
 
+function stripReflectionLayerMoments(analysis: EmotionAnalysis): EmotionAnalysis {
+  const baseMoments = analysis.moments.filter((m) => !m.isReflectionLayer);
+  if (baseMoments.length === analysis.moments.length || baseMoments.length === 0) {
+    return analysis;
+  }
+  return {
+    ...analysis,
+    moments: baseMoments,
+  };
+}
+
 function buildMicIcon(): SVGSVGElement {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
@@ -368,6 +417,28 @@ function buildMicIcon(): SVGSVGElement {
   const stem = document.createElementNS(ns, 'path');
   stem.setAttribute('d', 'M12 17v4M9 21h6');
   svg.appendChild(stem);
+
+  return svg;
+}
+
+function buildClearIcon(): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 20 20');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.65');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+
+  const lineA = document.createElementNS(ns, 'path');
+  lineA.setAttribute('d', 'M5.5 5.5L14.5 14.5');
+  svg.appendChild(lineA);
+
+  const lineB = document.createElementNS(ns, 'path');
+  lineB.setAttribute('d', 'M14.5 5.5L5.5 14.5');
+  svg.appendChild(lineB);
 
   return svg;
 }
@@ -401,6 +472,12 @@ interface HeardDisplayItem {
   pigmentId?: PigmentId;
   pigmentName?: string;
   visualRationale?: string;
+  isReflectionLayer?: boolean;
+}
+
+interface JournalHistoryState {
+  journalView: 'write' | 'painted';
+  hasPainting?: boolean;
 }
 
 export function mountJournalApp(root: HTMLElement): () => void {
@@ -499,6 +576,17 @@ export function mountJournalApp(root: HTMLElement): () => void {
   textarea.setAttribute('aria-describedby', 'journal-prompt form-hint');
   notebookWrap.appendChild(textarea);
 
+  const clearTextButton = document.createElement('button');
+  clearTextButton.type = 'button';
+  clearTextButton.id = 'clear-text-button';
+  clearTextButton.className = 'clear-text-button';
+  clearTextButton.setAttribute('aria-label', 'Clear text');
+  clearTextButton.title = 'Clear text';
+  clearTextButton.tabIndex = -1;
+  clearTextButton.setAttribute('aria-hidden', 'true');
+  clearTextButton.appendChild(buildClearIcon());
+  notebookWrap.appendChild(clearTextButton);
+
   const voiceButton = document.createElement('button');
   voiceButton.type = 'button';
   voiceButton.id = 'voice-button';
@@ -508,6 +596,24 @@ export function mountJournalApp(root: HTMLElement): () => void {
   voiceButton.hidden = true;
   voiceButton.appendChild(buildMicIcon());
   notebookWrap.appendChild(voiceButton);
+
+  const clearUndoBar = document.createElement('div');
+  clearUndoBar.id = 'clear-undo-bar';
+  clearUndoBar.className = 'clear-undo-bar';
+  clearUndoBar.hidden = true;
+  form.appendChild(clearUndoBar);
+
+  const clearUndoLabel = document.createElement('span');
+  clearUndoLabel.className = 'clear-undo-label';
+  clearUndoLabel.textContent = 'Text cleared \u00B7';
+  clearUndoBar.appendChild(clearUndoLabel);
+
+  const clearUndoButton = document.createElement('button');
+  clearUndoButton.type = 'button';
+  clearUndoButton.id = 'clear-undo-button';
+  clearUndoButton.className = 'quiet-action clear-undo-btn';
+  clearUndoButton.textContent = 'Undo';
+  clearUndoBar.appendChild(clearUndoButton);
 
   const formHint = document.createElement('p');
   formHint.id = 'form-hint';
@@ -532,6 +638,65 @@ export function mountJournalApp(root: HTMLElement): () => void {
   exampleButton.className = 'quiet-action';
   exampleButton.textContent = 'or try an example day';
   actionRow.appendChild(exampleButton);
+
+  // Gentle non-blocking Pre-Paint Clarifier panel (shown only when needsClarification === true)
+  const clarifierPanel = document.createElement('section');
+  clarifierPanel.className = 'clarifier-panel';
+  clarifierPanel.id = 'prepaint-clarifier';
+  clarifierPanel.setAttribute('aria-labelledby', 'clarifier-question');
+  clarifierPanel.hidden = true;
+  column.appendChild(clarifierPanel);
+
+  const clarifierQuestion = document.createElement('p');
+  clarifierQuestion.className = 'clarifier-question';
+  clarifierQuestion.id = 'clarifier-question';
+  clarifierPanel.appendChild(clarifierQuestion);
+
+  const clarifierChoices = document.createElement('div');
+  clarifierChoices.className = 'clarifier-choices';
+  clarifierPanel.appendChild(clarifierChoices);
+
+  for (const option of CLARIFIER_FEELING_OPTIONS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'quiet-action clarifier-choice';
+    btn.dataset.clarifierOption = option.id;
+    btn.textContent = option.label;
+    btn.addEventListener('click', () => {
+      void finishClarification({
+        emphasizedFeeling: option.feeling,
+        clarificationNote: option.note,
+      });
+    });
+    clarifierChoices.appendChild(btn);
+  }
+
+  const clarifierInputRow = document.createElement('div');
+  clarifierInputRow.className = 'clarifier-input-row';
+  clarifierPanel.appendChild(clarifierInputRow);
+
+  const clarifierNoteInput = document.createElement('input');
+  clarifierNoteInput.type = 'text';
+  clarifierNoteInput.id = 'clarifier-note-input';
+  clarifierNoteInput.className = 'inline-note-input';
+  clarifierNoteInput.maxLength = 140;
+  clarifierNoteInput.placeholder = 'Or add a few words...';
+  clarifierNoteInput.setAttribute('aria-label', 'Optional note about what sat underneath today');
+  clarifierInputRow.appendChild(clarifierNoteInput);
+
+  const clarifierApplyBtn = document.createElement('button');
+  clarifierApplyBtn.type = 'button';
+  clarifierApplyBtn.id = 'clarifier-apply-btn';
+  clarifierApplyBtn.className = 'quiet-action clarifier-apply-btn';
+  clarifierApplyBtn.textContent = 'Paint with this';
+  clarifierInputRow.appendChild(clarifierApplyBtn);
+
+  const clarifierSkipBtn = document.createElement('button');
+  clarifierSkipBtn.type = 'button';
+  clarifierSkipBtn.id = 'clarifier-skip-btn';
+  clarifierSkipBtn.className = 'quiet-action clarifier-skip-btn';
+  clarifierSkipBtn.textContent = 'Paint as it is';
+  clarifierInputRow.appendChild(clarifierSkipBtn);
 
   // Exhibit Stage: left watercolor canvas + right museum placard on desktop; stacked + guide on mobile
   const paintingStage = document.createElement('figure');
@@ -750,12 +915,111 @@ export function mountJournalApp(root: HTMLElement): () => void {
   exhibitFooter.hidden = true;
   paintingStage.appendChild(exhibitFooter);
 
-  // Quiet contemplative reflective question
+  // Quiet contemplative reflective question + dedicated response & layer composer
+  const reflectionBlock = document.createElement('div');
+  reflectionBlock.className = 'reflection-block';
+  reflectionBlock.id = 'reflection-block';
+  reflectionBlock.hidden = true;
+  exhibitFooter.appendChild(reflectionBlock);
+
   const reflectiveQuestion = document.createElement('p');
   reflectiveQuestion.className = 'reflective-question';
   reflectiveQuestion.id = 'reflective-question';
-  reflectiveQuestion.hidden = true;
-  exhibitFooter.appendChild(reflectiveQuestion);
+  reflectionBlock.appendChild(reflectiveQuestion);
+
+  const reflectionRespondBtn = document.createElement('button');
+  reflectionRespondBtn.type = 'button';
+  reflectionRespondBtn.id = 'reflection-respond-btn';
+  reflectionRespondBtn.className = 'quiet-action reflection-respond-btn';
+  reflectionRespondBtn.setAttribute('aria-expanded', 'false');
+  reflectionRespondBtn.textContent = 'Respond to this question';
+  reflectionBlock.appendChild(reflectionRespondBtn);
+
+  const reflectionSavedView = document.createElement('div');
+  reflectionSavedView.className = 'reflection-saved';
+  reflectionSavedView.id = 'reflection-saved';
+  reflectionSavedView.hidden = true;
+  reflectionBlock.appendChild(reflectionSavedView);
+
+  const reflectionSavedText = document.createElement('p');
+  reflectionSavedText.className = 'reflection-saved-text';
+  reflectionSavedText.id = 'reflection-saved-text';
+  reflectionSavedView.appendChild(reflectionSavedText);
+
+  const reflectionSavedActions = document.createElement('div');
+  reflectionSavedActions.className = 'reflection-saved-actions';
+  reflectionSavedView.appendChild(reflectionSavedActions);
+
+  const reflectionLayeredNote = document.createElement('span');
+  reflectionLayeredNote.className = 'reflection-layered-note';
+  reflectionLayeredNote.id = 'reflection-layered-note';
+  reflectionLayeredNote.textContent = 'Added as a watercolor layer';
+  reflectionLayeredNote.hidden = true;
+  reflectionSavedActions.appendChild(reflectionLayeredNote);
+
+  const reflectionEditBtn = document.createElement('button');
+  reflectionEditBtn.type = 'button';
+  reflectionEditBtn.id = 'reflection-edit-btn';
+  reflectionEditBtn.className = 'quiet-action';
+  reflectionEditBtn.textContent = 'Edit response';
+  reflectionSavedActions.appendChild(reflectionEditBtn);
+
+  const reflectionUpgradeLayerBtn = document.createElement('button');
+  reflectionUpgradeLayerBtn.type = 'button';
+  reflectionUpgradeLayerBtn.id = 'reflection-upgrade-layer-btn';
+  reflectionUpgradeLayerBtn.className = 'quiet-action reflection-layer-action';
+  reflectionUpgradeLayerBtn.textContent = 'Add layer to painting';
+  reflectionSavedActions.appendChild(reflectionUpgradeLayerBtn);
+
+  const reflectionEditor = document.createElement('div');
+  reflectionEditor.className = 'reflection-editor';
+  reflectionEditor.id = 'reflection-editor';
+  reflectionEditor.hidden = true;
+  reflectionBlock.appendChild(reflectionEditor);
+
+  const reflectionTextareaLabel = document.createElement('label');
+  reflectionTextareaLabel.className = 'visually-hidden';
+  reflectionTextareaLabel.htmlFor = 'reflection-answer-input';
+  reflectionTextareaLabel.textContent = 'Your response to the reflection question';
+  reflectionEditor.appendChild(reflectionTextareaLabel);
+
+  const reflectionTextarea = document.createElement('textarea');
+  reflectionTextarea.id = 'reflection-answer-input';
+  reflectionTextarea.className = 'reflection-textarea';
+  reflectionTextarea.rows = 3;
+  reflectionTextarea.placeholder = 'Write a thought back to yourself...';
+  reflectionEditor.appendChild(reflectionTextarea);
+
+  const reflectionEditorHint = document.createElement('p');
+  reflectionEditorHint.className = 'form-hint';
+  reflectionEditorHint.id = 'reflection-editor-hint';
+  reflectionEditorHint.hidden = true;
+  reflectionEditor.appendChild(reflectionEditorHint);
+
+  const reflectionEditorActions = document.createElement('div');
+  reflectionEditorActions.className = 'reflection-editor-actions';
+  reflectionEditor.appendChild(reflectionEditorActions);
+
+  const reflectionSaveNoteBtn = document.createElement('button');
+  reflectionSaveNoteBtn.type = 'button';
+  reflectionSaveNoteBtn.id = 'reflection-save-btn';
+  reflectionSaveNoteBtn.className = 'quiet-action reflection-primary-action';
+  reflectionSaveNoteBtn.textContent = 'Save note';
+  reflectionEditorActions.appendChild(reflectionSaveNoteBtn);
+
+  const reflectionAddLayerBtn = document.createElement('button');
+  reflectionAddLayerBtn.type = 'button';
+  reflectionAddLayerBtn.id = 'reflection-layer-btn';
+  reflectionAddLayerBtn.className = 'quiet-action reflection-layer-action';
+  reflectionAddLayerBtn.textContent = 'Add layer to painting';
+  reflectionEditorActions.appendChild(reflectionAddLayerBtn);
+
+  const reflectionCancelBtn = document.createElement('button');
+  reflectionCancelBtn.type = 'button';
+  reflectionCancelBtn.id = 'reflection-cancel-btn';
+  reflectionCancelBtn.className = 'quiet-action';
+  reflectionCancelBtn.textContent = 'Cancel';
+  reflectionEditorActions.appendChild(reflectionCancelBtn);
 
   // "Did I understand your day?" gentle artist correction
   const correctionSection = document.createElement('div');
@@ -826,6 +1090,65 @@ export function mountJournalApp(root: HTMLElement): () => void {
   sentencePicker.setAttribute('aria-label', 'Choose a sentence to emphasize');
   sentencePicker.hidden = true;
   correctionSection.appendChild(sentencePicker);
+
+  // Step 2 after picking a sentence: "What did this moment make you feel?"
+  const sentenceFeelingStep = document.createElement('div');
+  sentenceFeelingStep.className = 'feeling-step';
+  sentenceFeelingStep.id = 'sentence-feeling-step';
+  sentenceFeelingStep.hidden = true;
+  correctionSection.appendChild(sentenceFeelingStep);
+
+  const feelingStepPrompt = document.createElement('p');
+  feelingStepPrompt.className = 'feeling-step-prompt';
+  feelingStepPrompt.textContent = 'What did this moment make you feel?';
+  sentenceFeelingStep.appendChild(feelingStepPrompt);
+
+  const feelingStepOptions = document.createElement('div');
+  feelingStepOptions.className = 'feeling-step-options';
+  sentenceFeelingStep.appendChild(feelingStepOptions);
+
+  for (const option of MOMENT_FEELING_OPTIONS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'quiet-action feeling-step-choice';
+    btn.dataset.momentFeeling = option.id;
+    btn.textContent = option.label;
+    btn.addEventListener('click', () => {
+      if (!pendingEmphasizedQuote) {
+        return;
+      }
+      const chosenQuote = pendingEmphasizedQuote;
+      isSentencePickerOpen = false;
+      pendingEmphasizedQuote = null;
+      void applyCorrection({
+        toneShift: currentCorrection?.toneShift,
+        emphasizedQuote: chosenQuote,
+        emphasizedFeeling: option.feeling,
+        clarificationNote: option.note,
+      });
+    });
+    feelingStepOptions.appendChild(btn);
+  }
+
+  const feelingCustomRow = document.createElement('div');
+  feelingCustomRow.className = 'feeling-custom-row';
+  sentenceFeelingStep.appendChild(feelingCustomRow);
+
+  const feelingCustomInput = document.createElement('input');
+  feelingCustomInput.type = 'text';
+  feelingCustomInput.id = 'feeling-custom-input';
+  feelingCustomInput.className = 'inline-note-input';
+  feelingCustomInput.maxLength = 120;
+  feelingCustomInput.placeholder = 'Something else...';
+  feelingCustomInput.setAttribute('aria-label', 'Describe what this moment made you feel');
+  feelingCustomRow.appendChild(feelingCustomInput);
+
+  const feelingCustomApplyBtn = document.createElement('button');
+  feelingCustomApplyBtn.type = 'button';
+  feelingCustomApplyBtn.id = 'feeling-custom-apply';
+  feelingCustomApplyBtn.className = 'quiet-action feeling-custom-apply';
+  feelingCustomApplyBtn.textContent = 'Repaint';
+  feelingCustomRow.appendChild(feelingCustomApplyBtn);
 
   // Upgraded artwork action bar
   const placardActions = document.createElement('div');
@@ -912,7 +1235,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
   discardCancelButton.textContent = 'Cancel';
   discardConfirmActions.appendChild(discardCancelButton);
 
-  // Past Days archive below the fold: Gallery + Month calendar + Privacy/JSON backup
+  // Past Days archive below the fold: Gallery + Month calendar
   const gallerySection = document.createElement('section');
   gallerySection.className = 'gallery-section';
   gallerySection.id = 'gallery-section';
@@ -980,20 +1303,24 @@ export function mountJournalApp(root: HTMLElement): () => void {
   calendarInner.id = 'calendar-wrap';
   calendarPanel.appendChild(calendarInner);
 
-  // Quiet privacy & JSON backup footer inside Past days
+  // Understated Privacy, Backup & Opt-In Deeper AI Listening Footer
   const archiveFooter = document.createElement('footer');
   archiveFooter.className = 'archive-footer';
-  gallerySection.appendChild(archiveFooter);
+  archiveFooter.id = 'archive-footer';
+  main.appendChild(archiveFooter);
+
+  const archiveFooterRow = document.createElement('div');
+  archiveFooterRow.className = 'archive-footer-row';
+  archiveFooter.appendChild(archiveFooterRow);
 
   const privacyNote = document.createElement('p');
   privacyNote.className = 'privacy-note';
-  privacyNote.textContent =
-    'Stored privately in your browser only. Nothing leaves your device.';
-  archiveFooter.appendChild(privacyNote);
+  privacyNote.id = 'privacy-note';
+  archiveFooterRow.appendChild(privacyNote);
 
   const backupActions = document.createElement('div');
   backupActions.className = 'backup-actions';
-  archiveFooter.appendChild(backupActions);
+  archiveFooterRow.appendChild(backupActions);
 
   const exportBackupButton = document.createElement('button');
   exportBackupButton.type = 'button';
@@ -1009,6 +1336,14 @@ export function mountJournalApp(root: HTMLElement): () => void {
   importBackupButton.textContent = 'Import backup';
   backupActions.appendChild(importBackupButton);
 
+  const aiSettingsToggle = document.createElement('button');
+  aiSettingsToggle.type = 'button';
+  aiSettingsToggle.id = 'ai-settings-toggle';
+  aiSettingsToggle.className = 'quiet-action';
+  aiSettingsToggle.setAttribute('aria-expanded', 'false');
+  aiSettingsToggle.textContent = 'Deeper AI listening (off)';
+  backupActions.appendChild(aiSettingsToggle);
+
   const importFileInput = document.createElement('input');
   importFileInput.type = 'file';
   importFileInput.id = 'import-backup-input';
@@ -1023,6 +1358,73 @@ export function mountJournalApp(root: HTMLElement): () => void {
   backupStatus.hidden = true;
   archiveFooter.appendChild(backupStatus);
 
+  // Expandable Opt-In Gemini AI Listening Drawer (strictly OFF by default)
+  const aiDrawer = document.createElement('div');
+  aiDrawer.className = 'ai-settings-drawer';
+  aiDrawer.id = 'ai-settings-drawer';
+  aiDrawer.hidden = true;
+  archiveFooter.appendChild(aiDrawer);
+
+  const aiToggleRow = document.createElement('div');
+  aiToggleRow.className = 'ai-toggle-row';
+  aiDrawer.appendChild(aiToggleRow);
+
+  const aiEnabledCheckbox = document.createElement('input');
+  aiEnabledCheckbox.type = 'checkbox';
+  aiEnabledCheckbox.id = 'ai-enabled-checkbox';
+  aiEnabledCheckbox.className = 'ai-checkbox';
+  aiToggleRow.appendChild(aiEnabledCheckbox);
+
+  const aiEnabledLabel = document.createElement('label');
+  aiEnabledLabel.htmlFor = 'ai-enabled-checkbox';
+  aiEnabledLabel.className = 'ai-checkbox-label';
+  aiEnabledLabel.textContent = 'Use Gemini AI for deeper implicit reading (optional)';
+  aiToggleRow.appendChild(aiEnabledLabel);
+
+  const aiKeyField = document.createElement('div');
+  aiKeyField.className = 'ai-key-field';
+  aiDrawer.appendChild(aiKeyField);
+
+  const aiKeyLabel = document.createElement('label');
+  aiKeyLabel.htmlFor = 'ai-key-input';
+  aiKeyLabel.className = 'ai-key-label';
+  aiKeyLabel.textContent = 'Your Gemini API key (saved only in this browser)';
+  aiKeyField.appendChild(aiKeyLabel);
+
+  const aiKeyControls = document.createElement('div');
+  aiKeyControls.className = 'ai-key-controls';
+  aiKeyField.appendChild(aiKeyControls);
+
+  const aiKeyInput = document.createElement('input');
+  aiKeyInput.type = 'password';
+  aiKeyInput.id = 'ai-key-input';
+  aiKeyInput.className = 'inline-note-input ai-key-input';
+  aiKeyInput.autocomplete = 'off';
+  aiKeyInput.spellcheck = false;
+  aiKeyInput.placeholder = 'Paste your Gemini API key...';
+  aiKeyControls.appendChild(aiKeyInput);
+
+  const aiSaveButton = document.createElement('button');
+  aiSaveButton.type = 'button';
+  aiSaveButton.id = 'ai-save-button';
+  aiSaveButton.className = 'quiet-action ai-save-btn';
+  aiSaveButton.textContent = 'Save';
+  aiKeyControls.appendChild(aiSaveButton);
+
+  const aiClearButton = document.createElement('button');
+  aiClearButton.type = 'button';
+  aiClearButton.id = 'ai-clear-button';
+  aiClearButton.className = 'quiet-action';
+  aiClearButton.textContent = 'Clear key';
+  aiKeyControls.appendChild(aiClearButton);
+
+  const aiDrawerHint = document.createElement('p');
+  aiDrawerHint.className = 'ai-drawer-hint';
+  aiDrawerHint.id = 'ai-drawer-hint';
+  aiDrawerHint.textContent =
+    'Off by default. When enabled, your journal text is sent directly from your browser to Google Gemini using your own key, with automatic local fallback if offline.';
+  aiDrawer.appendChild(aiDrawerHint);
+
   // Single centralized polite live region
   const liveStatus = document.createElement('div');
   liveStatus.id = 'live-status';
@@ -1033,20 +1435,35 @@ export function mountJournalApp(root: HTMLElement): () => void {
 
   // State
   let entries: JournalEntry[] = loadEntries();
+  let aiSettings: AiListeningSettings = loadAiSettings();
+  let isAiDrawerOpen = false;
+  let activeRequestSeq = 0;
+
   let currentText = '';
   let currentAnalysis: EmotionAnalysis | null = null;
+  let baseAnalysisBeforeReflection: EmotionAnalysis | null = null;
   let currentTextureSeedOffset = 0;
   let currentCustomTitle: string | undefined;
   let currentCorrection: ArtistCorrection | undefined;
+  let currentReflectionAnswer: string | undefined;
+  let currentReflectionLayered = false;
+  let isEditingReflection = false;
   let currentEntryDateIso = new Date().toISOString();
   let activeEntryId: string | null = null;
   let isKept = false;
   let isPainting = false;
+  let isListeningRemotely = false;
   let isImmersive = false;
   let isEditorExpanded = true;
   let isEditingTitle = false;
   let isSentencePickerOpen = false;
+  let pendingEmphasizedQuote: string | null = null;
   let hasAcknowledgedUnderstanding = false;
+
+  // Pre-paint clarifier state
+  let pendingClarifyText: string | null = null;
+  let pendingClarifyAnalysis: EmotionAnalysis | null = null;
+  let clarifiedText: string | null = null;
 
   let currentPaintHandle: PaintHandle | null = null;
   let currentRegions: readonly PaintedRegion[] = [];
@@ -1062,16 +1479,21 @@ export function mountJournalApp(root: HTMLElement): () => void {
       : new Date();
   let calendarYear = initialCalDate.getFullYear();
   let calendarMonth = initialCalDate.getMonth();
+  let calendarSelectedDateKey: string | null = null;
 
   let exampleCursor = 0;
   let announceTimer: number | null = null;
   let draftSaveTimer: number | null = null;
+  let clearUndoTimer: number | null = null;
+  let lastClearedText: string | null = null;
   let lastCanvasWidth = 0;
 
-  interface JournalHistoryState {
-    journalView: 'write' | 'painted';
-    hasPainting?: boolean;
-  }
+  let voiceBaseText = '';
+  let voiceFinalBuffer = '';
+  let voiceController: VoiceController | null = null;
+
+  const isAiListeningActive = (): boolean =>
+    Boolean(aiSettings.enabled && aiSettings.apiKey.trim().length > 0);
 
   const getCurrentHistoryView = (): JournalHistoryState | null => {
     const raw = window.history.state as Partial<JournalHistoryState> | null;
@@ -1095,7 +1517,10 @@ export function mountJournalApp(root: HTMLElement): () => void {
 
   const replaceHistoryView = (view: 'write' | 'painted', hasPainting: boolean): void => {
     try {
-      window.history.replaceState({ journalView: view, hasPainting } satisfies JournalHistoryState, '');
+      window.history.replaceState(
+        { journalView: view, hasPainting } satisfies JournalHistoryState,
+        '',
+      );
     } catch {
       // Ignore history restrictions in sandboxed environments.
     }
@@ -1131,9 +1556,28 @@ export function mountJournalApp(root: HTMLElement): () => void {
     discardConfirm.hidden = true;
   };
 
-  let voiceBaseText = '';
-  let voiceFinalBuffer = '';
-  let voiceController: VoiceController | null = null;
+  const syncClearTextButton = (): void => {
+    const hasText = textarea.value.length > 0;
+    clearTextButton.classList.toggle('is-visible', hasText);
+    clearTextButton.tabIndex = hasText ? 0 : -1;
+    clearTextButton.setAttribute('aria-hidden', hasText ? 'false' : 'true');
+  };
+
+  const hideClearUndo = (): void => {
+    if (clearUndoTimer !== null) {
+      window.clearTimeout(clearUndoTimer);
+      clearUndoTimer = null;
+    }
+    lastClearedText = null;
+    clearUndoBar.hidden = true;
+  };
+
+  const hideClarifier = (): void => {
+    pendingClarifyText = null;
+    pendingClarifyAnalysis = null;
+    clarifierPanel.hidden = true;
+    clarifierNoteInput.value = '';
+  };
 
   const getDisplayTitle = (): string => {
     if (currentCustomTitle && currentCustomTitle.trim().length > 0) {
@@ -1178,6 +1622,22 @@ export function mountJournalApp(root: HTMLElement): () => void {
       backupStatus.textContent = '';
       backupStatus.hidden = true;
     }
+  };
+
+  const syncPrivacyAndAiUi = (): void => {
+    const active = isAiListeningActive();
+    privacyNote.textContent = active
+      ? 'Optional Gemini AI listening is on; entries are sent directly to Google Gemini using your own API key.'
+      : 'Stored privately in your browser only. Nothing leaves your device.';
+    aiSettingsToggle.textContent = active
+      ? 'Deeper AI listening (on)'
+      : 'Deeper AI listening (off)';
+    aiSettingsToggle.setAttribute('aria-expanded', isAiDrawerOpen ? 'true' : 'false');
+    aiSettingsToggle.classList.toggle('is-active', active || isAiDrawerOpen);
+    aiDrawer.hidden = !isAiDrawerOpen;
+    aiEnabledCheckbox.checked = aiSettings.enabled;
+    aiKeyInput.value = aiSettings.apiKey;
+    exportBackupButton.hidden = entries.length === 0;
   };
 
   const setAmbientForAnalysis = (analysis: EmotionAnalysis | null): void => {
@@ -1229,6 +1689,47 @@ export function mountJournalApp(root: HTMLElement): () => void {
     titleInput.value = title;
   };
 
+  const updateReflectionResponseUi = (): void => {
+    const questionText = currentAnalysis?.reflectiveQuestion?.trim() ?? '';
+    if (!questionText) {
+      reflectionBlock.hidden = true;
+      return;
+    }
+
+    reflectionBlock.hidden = false;
+    reflectiveQuestion.textContent = questionText;
+
+    const hasSaved = Boolean(currentReflectionAnswer && currentReflectionAnswer.trim().length > 0);
+
+    if (isEditingReflection) {
+      reflectionRespondBtn.hidden = true;
+      reflectionRespondBtn.setAttribute('aria-expanded', 'true');
+      reflectionSavedView.hidden = true;
+      reflectionEditor.hidden = false;
+      reflectionEditorHint.hidden = true;
+      reflectionAddLayerBtn.textContent = currentReflectionLayered
+        ? 'Update painting layer'
+        : 'Add layer to painting';
+      return;
+    }
+
+    reflectionEditor.hidden = true;
+    reflectionEditorHint.hidden = true;
+
+    if (hasSaved && currentReflectionAnswer) {
+      reflectionRespondBtn.hidden = true;
+      reflectionRespondBtn.setAttribute('aria-expanded', 'false');
+      reflectionSavedView.hidden = false;
+      reflectionSavedText.textContent = `\u201C${currentReflectionAnswer}\u201D`;
+      reflectionLayeredNote.hidden = !currentReflectionLayered;
+      reflectionUpgradeLayerBtn.hidden = currentReflectionLayered;
+    } else {
+      reflectionRespondBtn.hidden = false;
+      reflectionRespondBtn.setAttribute('aria-expanded', 'false');
+      reflectionSavedView.hidden = true;
+    }
+  };
+
   const updateCorrectionUi = (): void => {
     const activeTone = currentCorrection?.toneShift;
     for (const [tone, btn] of toneButtons.entries()) {
@@ -1241,7 +1742,10 @@ export function mountJournalApp(root: HTMLElement): () => void {
     yesRightButton.classList.toggle('is-active', hasAcknowledgedUnderstanding);
 
     const hasCorrection = Boolean(
-      currentCorrection?.toneShift || currentCorrection?.emphasizedQuote,
+      currentCorrection?.toneShift ||
+        currentCorrection?.emphasizedQuote ||
+        currentCorrection?.emphasizedFeeling ||
+        currentCorrection?.clarificationNote,
     );
     resetCorrectionButton.hidden = !hasCorrection;
 
@@ -1258,7 +1762,18 @@ export function mountJournalApp(root: HTMLElement): () => void {
       correctionAck.textContent = 'Glad it resonated with your day.';
       correctionAck.hidden = false;
     } else if (currentCorrection?.emphasizedQuote) {
-      correctionAck.textContent = `Emphasizing \u201C${formatSnippetPreview(currentCorrection.emphasizedQuote, 72)}\u201D.`;
+      const feelingNote = currentCorrection.emphasizedFeeling
+        ? ` as ${EXPERIENTIAL_STATE_LABELS[currentCorrection.emphasizedFeeling].toLowerCase()}`
+        : currentCorrection.clarificationNote
+          ? ` as ${currentCorrection.clarificationNote}`
+          : '';
+      correctionAck.textContent = `Centering \u201C${formatSnippetPreview(currentCorrection.emphasizedQuote, 64)}\u201D${feelingNote}.`;
+      correctionAck.hidden = false;
+    } else if (currentCorrection?.emphasizedFeeling || currentCorrection?.clarificationNote) {
+      const label = currentCorrection.emphasizedFeeling
+        ? EXPERIENTIAL_STATE_LABELS[currentCorrection.emphasizedFeeling].toLowerCase()
+        : currentCorrection.clarificationNote;
+      correctionAck.textContent = `Listening closer for ${label}.`;
       correctionAck.hidden = false;
     } else {
       correctionAck.textContent = '';
@@ -1268,6 +1783,8 @@ export function mountJournalApp(root: HTMLElement): () => void {
     if (!isSentencePickerOpen || !currentText) {
       sentencePicker.hidden = true;
       sentencePicker.replaceChildren();
+      sentenceFeelingStep.hidden = true;
+      pendingEmphasizedQuote = null;
       return;
     }
 
@@ -1280,21 +1797,27 @@ export function mountJournalApp(root: HTMLElement): () => void {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'sentence-option';
-      const selected = currentCorrection?.emphasizedQuote === sentence;
+      const selected =
+        pendingEmphasizedQuote === sentence ||
+        (pendingEmphasizedQuote === null && currentCorrection?.emphasizedQuote === sentence);
       btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
       btn.classList.toggle('is-selected', selected);
       btn.textContent = `\u201C${sentence}\u201D`;
       btn.addEventListener('click', () => {
-        const nextQuote =
-          currentCorrection?.emphasizedQuote === sentence ? undefined : sentence;
-        applyCorrection({
-          toneShift: currentCorrection?.toneShift,
-          emphasizedQuote: nextQuote,
-        });
+        pendingEmphasizedQuote = pendingEmphasizedQuote === sentence ? null : sentence;
+        feelingCustomInput.value = '';
+        updateCorrectionUi();
+        if (pendingEmphasizedQuote) {
+          const firstFeeling =
+            sentenceFeelingStep.querySelector<HTMLButtonElement>('.feeling-step-choice');
+          firstFeeling?.focus();
+        }
       });
       li.appendChild(btn);
       sentencePicker.appendChild(li);
     }
+
+    sentenceFeelingStep.hidden = !pendingEmphasizedQuote;
   };
 
   const syncRegionSpotlightUi = (): void => {
@@ -1452,7 +1975,10 @@ export function mountJournalApp(root: HTMLElement): () => void {
     }
   };
 
-  const renderCanvasPinsAndMobileGuide = (regions: readonly PaintedRegion[]): void => {
+  const renderCanvasPinsAndMobileGuide = (
+    analysis: EmotionAnalysis,
+    regions: readonly PaintedRegion[],
+  ): void => {
     canvasPinsLayer.replaceChildren();
     mobileGuideTabs.replaceChildren();
 
@@ -1482,10 +2008,48 @@ export function mountJournalApp(root: HTMLElement): () => void {
     mobileGuideTabs.appendChild(fullTab);
 
     const usedLabels = new Set<string>();
+    const reflectionMomentIds = new Set(
+      analysis.moments.filter((m) => m.isReflectionLayer).map((m) => m.id),
+    );
+
+    // Deterministic gentle de-overlap pass so concentric regions (e.g. embrace) never stack pins
+    const pinCoords = regions.map((region) => ({
+      x: Math.max(10, Math.min(90, region.bounds.cx * 100)),
+      y: Math.max(12, Math.min(88, region.bounds.cy * 100)),
+    }));
+    const minDist = 11.5;
+    for (let iter = 0; iter < 12; iter += 1) {
+      let moved = false;
+      for (let i = 0; i < pinCoords.length; i += 1) {
+        for (let j = i + 1; j < pinCoords.length; j += 1) {
+          const dx = pinCoords[j].x - pinCoords[i].x;
+          const dy = (pinCoords[j].y - pinCoords[i].y) * 0.75;
+          const dist = Math.hypot(dx, dy);
+          if (dist < minDist) {
+            const angle =
+              dist > 0.25
+                ? Math.atan2(dy, dx)
+                : ((i + j) * 2.09439510239 - Math.PI / 2);
+            const push = (minDist - dist) * 0.55;
+            const px = Math.cos(angle) * push;
+            const py = (Math.sin(angle) * push) / 0.75;
+            pinCoords[i].x = Math.max(10, Math.min(90, pinCoords[i].x - px));
+            pinCoords[i].y = Math.max(12, Math.min(88, pinCoords[i].y - py));
+            pinCoords[j].x = Math.max(10, Math.min(90, pinCoords[j].x + px));
+            pinCoords[j].y = Math.max(12, Math.min(88, pinCoords[j].y + py));
+            moved = true;
+          }
+        }
+      }
+      if (!moved) {
+        break;
+      }
+    }
 
     regions.forEach((region, index) => {
       const accentColor = getRegionAccentCssColor(region.emotion, region.pigmentId);
       const stepNum = index + 1;
+      const isReflection = reflectionMomentIds.has(region.momentId);
 
       // Subtle HTML overlay pin positioned over the region's visual center
       const pin = document.createElement('button');
@@ -1494,10 +2058,9 @@ export function mountJournalApp(root: HTMLElement): () => void {
       pin.dataset.regionId = region.id;
       pin.setAttribute('aria-pressed', 'false');
       pin.setAttribute('aria-label', `Explore region ${stepNum}: ${region.headline}`);
-      const leftPct = Math.max(8, Math.min(92, region.bounds.cx * 100));
-      const topPct = Math.max(10, Math.min(90, region.bounds.cy * 100));
-      pin.style.left = `${leftPct.toFixed(1)}%`;
-      pin.style.top = `${topPct.toFixed(1)}%`;
+      const coord = pinCoords[index];
+      pin.style.left = `${coord.x.toFixed(1)}%`;
+      pin.style.top = `${coord.y.toFixed(1)}%`;
       pin.style.setProperty('--pin-color', accentColor);
 
       const pinRing = document.createElement('span');
@@ -1544,7 +2107,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
       regionTab.appendChild(dot);
 
       const labelSpan = document.createElement('span');
-      labelSpan.textContent = `${stepNum} \u00B7 ${makeShortGuideLabel(region, usedLabels)}`;
+      labelSpan.textContent = `${stepNum} \u00B7 ${makeShortGuideLabel(region, isReflection, usedLabels)}`;
       regionTab.appendChild(labelSpan);
 
       regionTab.addEventListener('click', () => {
@@ -1558,6 +2121,9 @@ export function mountJournalApp(root: HTMLElement): () => void {
     analysis: EmotionAnalysis,
     regions: readonly PaintedRegion[],
   ): HeardDisplayItem[] => {
+    const reflectionMomentIds = new Set(
+      analysis.moments.filter((m) => m.isReflectionLayer).map((m) => m.id),
+    );
     if (regions.length > 0) {
       return regions.map((region) => ({
         regionId: region.id,
@@ -1568,6 +2134,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
         pigmentId: region.pigmentId,
         pigmentName: region.pigmentName,
         visualRationale: region.visualRationale,
+        isReflectionLayer: reflectionMomentIds.has(region.momentId),
       }));
     }
     if (analysis.moments && analysis.moments.length > 0) {
@@ -1577,6 +2144,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
         headline: moment.headline,
         explanation: moment.explanation,
         quote: moment.quote,
+        isReflectionLayer: Boolean(moment.isReflectionLayer),
       }));
     }
     return analysis.emotions.map((score) => ({
@@ -1609,6 +2177,9 @@ export function mountJournalApp(root: HTMLElement): () => void {
       if (item.regionId) {
         trigger.dataset.regionId = item.regionId;
       }
+      if (item.isReflectionLayer) {
+        trigger.dataset.reflectionLayer = 'true';
+      }
       trigger.setAttribute('aria-pressed', 'false');
       li.appendChild(trigger);
 
@@ -1626,6 +2197,13 @@ export function mountJournalApp(root: HTMLElement): () => void {
       headline.className = 'heard-headline';
       headline.textContent = item.headline;
       copy.appendChild(headline);
+
+      if (item.isReflectionLayer) {
+        const layerNote = document.createElement('span');
+        layerNote.className = 'heard-layer-origin';
+        layerNote.textContent = 'Added from your reflection';
+        copy.appendChild(layerNote);
+      }
 
       if (item.explanation) {
         const explanation = document.createElement('span');
@@ -1724,21 +2302,13 @@ export function mountJournalApp(root: HTMLElement): () => void {
     updateTitleDisplay();
     placardReflection.textContent = analysis.reflection;
     updateKeepButtonUi();
-
-    if (analysis.reflectiveQuestion && analysis.reflectiveQuestion.trim().length > 0) {
-      reflectiveQuestion.textContent = analysis.reflectiveQuestion.trim();
-      reflectiveQuestion.hidden = false;
-    } else {
-      reflectiveQuestion.textContent = '';
-      reflectiveQuestion.hidden = true;
-    }
-
+    updateReflectionResponseUi();
     updateCorrectionUi();
 
     placard.hidden = false;
     exhibitFooter.hidden = false;
     placard.classList.remove('is-entering');
-    renderCanvasPinsAndMobileGuide(regions);
+    renderCanvasPinsAndMobileGuide(analysis, regions);
     renderHeardItems(analysis, regions, textureSeedOffset);
 
     if (animateReveal) {
@@ -1747,12 +2317,40 @@ export function mountJournalApp(root: HTMLElement): () => void {
     }
   };
 
-  const setPaintingBusy = (busy: boolean): void => {
+  const setPaintingBusy = (busy: boolean, label?: string): void => {
     isPainting = busy;
-    paintButton.textContent = busy ? 'Painting...' : 'Paint my day';
-    paintButton.classList.toggle('is-painting', busy);
-    canvasFrame.setAttribute('aria-busy', busy ? 'true' : 'false');
+    paintButton.textContent = label ?? (busy ? 'Painting...' : 'Paint my day');
+    paintButton.classList.toggle('is-painting', busy || isListeningRemotely);
+    canvasFrame.setAttribute('aria-busy', busy || isListeningRemotely ? 'true' : 'false');
     canvasFrame.classList.toggle('is-painting', busy);
+  };
+
+  const resolveAnalysis = async (
+    text: string,
+    correction?: ArtistCorrection,
+  ): Promise<{ analysis: EmotionAnalysis; fellBackFromAi: boolean }> => {
+    if (!isAiListeningActive()) {
+      return { analysis: analyzeJournal(text, correction), fellBackFromAi: false };
+    }
+
+    const requestId = ++activeRequestSeq;
+    isListeningRemotely = true;
+    paintButton.textContent = 'Listening closely...';
+    paintButton.classList.add('is-painting');
+    canvasFrame.setAttribute('aria-busy', 'true');
+
+    try {
+      const remote = await analyzeJournalWithGemini(text, aiSettings.apiKey, correction);
+      if (requestId === activeRequestSeq) {
+        isListeningRemotely = false;
+      }
+      return { analysis: remote, fellBackFromAi: false };
+    } catch {
+      if (requestId === activeRequestSeq) {
+        isListeningRemotely = false;
+      }
+      return { analysis: analyzeJournal(text, correction), fellBackFromAi: true };
+    }
   };
 
   const paintOnMainCanvas = (
@@ -1765,10 +2363,12 @@ export function mountJournalApp(root: HTMLElement): () => void {
       revealPlacardAnimation?: boolean;
       collapseEditor?: boolean;
       pushHistory?: boolean;
+      preserveBaseAnalysis?: boolean;
     },
   ): void => {
     cancelHoverClearTimer();
     hideDiscardConfirm();
+    hideClarifier();
     if (currentPaintHandle) {
       currentPaintHandle.cancel();
       currentPaintHandle = null;
@@ -1776,6 +2376,9 @@ export function mountJournalApp(root: HTMLElement): () => void {
 
     currentText = text;
     currentAnalysis = analysis;
+    if (!options.preserveBaseAnalysis) {
+      baseAnalysisBeforeReflection = stripReflectionLayerMoments(analysis);
+    }
     currentTextureSeedOffset = textureSeedOffset;
     isKept = options.kept;
     pinnedRegionId = null;
@@ -1864,7 +2467,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
     }
   };
 
-  const applyCorrection = (next: ArtistCorrection): void => {
+  const applyCorrection = async (next: ArtistCorrection): Promise<void> => {
     if (!currentText) {
       return;
     }
@@ -1875,16 +2478,104 @@ export function mountJournalApp(root: HTMLElement): () => void {
     if (next.emphasizedQuote && next.emphasizedQuote.trim().length > 0) {
       cleaned.emphasizedQuote = next.emphasizedQuote.trim();
     }
-    currentCorrection = cleaned.toneShift || cleaned.emphasizedQuote ? cleaned : undefined;
+    if (next.emphasizedFeeling) {
+      cleaned.emphasizedFeeling = next.emphasizedFeeling;
+    }
+    if (next.clarificationNote && next.clarificationNote.trim().length > 0) {
+      cleaned.clarificationNote = next.clarificationNote.trim();
+    }
+    currentCorrection =
+      cleaned.toneShift ||
+      cleaned.emphasizedQuote ||
+      cleaned.emphasizedFeeling ||
+      cleaned.clarificationNote
+        ? cleaned
+        : undefined;
     hasAcknowledgedUnderstanding = false;
 
-    const updatedAnalysis = analyzeJournal(currentText, currentCorrection);
+    const reqSeq = activeRequestSeq + 1;
+    const { analysis: resolved, fellBackFromAi } = await resolveAnalysis(
+      currentText,
+      currentCorrection,
+    );
+    if (isAiListeningActive() && reqSeq !== activeRequestSeq) {
+      return;
+    }
+
+    const updatedAnalysis =
+      currentReflectionLayered && currentReflectionAnswer
+        ? appendReflectionLayer(resolved, currentReflectionAnswer)
+        : resolved;
+    baseAnalysisBeforeReflection = resolved;
+
+    if (fellBackFromAi) {
+      setFormHint('Gemini AI was unavailable; painted using local listening instead.');
+    }
+
     paintOnMainCanvas(currentText, updatedAnalysis, currentTextureSeedOffset, {
       animate: true,
       kept: false,
       revealPlacardAnimation: false,
       collapseEditor: true,
       pushHistory: false,
+      preserveBaseAnalysis: true,
+    });
+    renderArchive();
+  };
+
+  const finishClarification = async (override: {
+    emphasizedFeeling?: ExperientialState;
+    clarificationNote?: string;
+    skip?: boolean;
+  }): Promise<void> => {
+    if (!pendingClarifyText) {
+      return;
+    }
+    const textToPaint = pendingClarifyText;
+    const cachedBase = pendingClarifyAnalysis;
+    clarifiedText = textToPaint;
+    hideClarifier();
+
+    activeEntryId = null;
+    currentCustomTitle = undefined;
+    currentReflectionAnswer = undefined;
+    currentReflectionLayered = false;
+    isEditingReflection = false;
+    currentEntryDateIso = new Date().toISOString();
+    isSentencePickerOpen = false;
+    pendingEmphasizedQuote = null;
+    hasAcknowledgedUnderstanding = false;
+
+    if (override.skip && cachedBase) {
+      currentCorrection = undefined;
+      paintOnMainCanvas(textToPaint, cachedBase, 0, {
+        animate: true,
+        kept: false,
+        revealPlacardAnimation: true,
+        collapseEditor: true,
+        pushHistory: true,
+      });
+      renderArchive();
+      return;
+    }
+
+    const correction: ArtistCorrection = {};
+    if (override.emphasizedFeeling) {
+      correction.emphasizedFeeling = override.emphasizedFeeling;
+    }
+    if (override.clarificationNote && override.clarificationNote.trim().length > 0) {
+      correction.clarificationNote = override.clarificationNote.trim();
+    }
+    currentCorrection =
+      correction.emphasizedFeeling || correction.clarificationNote ? correction : undefined;
+
+    const updatedAnalysis = analyzeJournal(textToPaint, currentCorrection);
+    paintOnMainCanvas(textToPaint, updatedAnalysis, 0, {
+      animate: true,
+      kept: false,
+      revealPlacardAnimation: true,
+      collapseEditor: true,
+      pushHistory: true,
     });
     renderArchive();
   };
@@ -1915,14 +2606,21 @@ export function mountJournalApp(root: HTMLElement): () => void {
 
   const openSavedEntry = (entry: JournalEntry): void => {
     clearDraft();
+    hideClarifier();
+    hideClearUndo();
     textarea.value = entry.text;
+    syncClearTextButton();
     textarea.removeAttribute('aria-invalid');
     setFormHint(null);
     activeEntryId = entry.id;
     currentCustomTitle = entry.customTitle;
     currentCorrection = entry.correction;
+    currentReflectionAnswer = entry.reflectionAnswer;
+    currentReflectionLayered = Boolean(entry.reflectionLayered && entry.reflectionAnswer);
+    isEditingReflection = false;
     currentEntryDateIso = entry.createdAt;
     isSentencePickerOpen = false;
+    pendingEmphasizedQuote = null;
     hasAcknowledgedUnderstanding = false;
 
     paintOnMainCanvas(entry.text, entry.analysis, entry.textureSeedOffset, {
@@ -2080,9 +2778,16 @@ export function mountJournalApp(root: HTMLElement): () => void {
       activeEntryId,
       year: calendarYear,
       month: calendarMonth,
+      selectedDateKey: calendarSelectedDateKey,
+      formatFeelingLabel: formatPrimaryFeelingLabel,
       onMonthChange: (nextYear, nextMonth) => {
         calendarYear = nextYear;
         calendarMonth = nextMonth;
+        calendarSelectedDateKey = null;
+        renderCalendarPanel();
+      },
+      onSelectDateKey: (nextKey) => {
+        calendarSelectedDateKey = nextKey;
         renderCalendarPanel();
       },
       onSelectEntry: openSavedEntry,
@@ -2115,10 +2820,12 @@ export function mountJournalApp(root: HTMLElement): () => void {
   };
 
   const renderArchive = (): void => {
+    syncPrivacyAndAiUi();
     if (entries.length === 0) {
       gallerySection.hidden = true;
       galleryGrid.replaceChildren();
       calendarInner.replaceChildren();
+      calendarSelectedDateKey = null;
       return;
     }
 
@@ -2202,6 +2909,134 @@ export function mountJournalApp(root: HTMLElement): () => void {
 
   mobileFullViewButton.addEventListener('click', () => {
     selectPinnedRegion(null, true);
+  });
+
+  // Pre-paint clarifier controls
+  clarifierApplyBtn.addEventListener('click', () => {
+    const note = clarifierNoteInput.value.trim();
+    if (!note) {
+      void finishClarification({ skip: true });
+      return;
+    }
+    void finishClarification({ clarificationNote: note });
+  });
+
+  clarifierNoteInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      if (event.isComposing || event.keyCode === 229) {
+        return;
+      }
+      event.preventDefault();
+      clarifierApplyBtn.click();
+    }
+  });
+
+  clarifierSkipBtn.addEventListener('click', () => {
+    void finishClarification({ skip: true });
+  });
+
+  // Reflection question response & "Add layer to painting"
+  const openReflectionEditor = (): void => {
+    isEditingReflection = true;
+    reflectionTextarea.value = currentReflectionAnswer ?? '';
+    updateReflectionResponseUi();
+    reflectionTextarea.focus();
+    reflectionTextarea.setSelectionRange(
+      reflectionTextarea.value.length,
+      reflectionTextarea.value.length,
+    );
+  };
+
+  reflectionRespondBtn.addEventListener('click', openReflectionEditor);
+  reflectionEditBtn.addEventListener('click', openReflectionEditor);
+
+  reflectionCancelBtn.addEventListener('click', () => {
+    isEditingReflection = false;
+    updateReflectionResponseUi();
+    if (currentReflectionAnswer) {
+      reflectionEditBtn.focus();
+    } else {
+      reflectionRespondBtn.focus();
+    }
+  });
+
+  reflectionSaveNoteBtn.addEventListener('click', () => {
+    const trimmed = reflectionTextarea.value.trim();
+    if (!trimmed) {
+      reflectionEditorHint.textContent = 'Write a brief thought first, or choose Cancel.';
+      reflectionEditorHint.hidden = false;
+      reflectionTextarea.focus();
+      return;
+    }
+    reflectionEditorHint.hidden = true;
+    currentReflectionAnswer = trimmed;
+    isEditingReflection = false;
+
+    if (activeEntryId && isKept) {
+      entries = updateEntryReflection(
+        activeEntryId,
+        currentReflectionAnswer,
+        currentReflectionLayered,
+        currentAnalysis ?? undefined,
+      );
+      renderArchive();
+    }
+
+    updateReflectionResponseUi();
+    announce('Saved your reflection note.');
+  });
+
+  const applyReflectionLayerToPainting = (answerText: string): void => {
+    if (!currentAnalysis || !currentText) {
+      return;
+    }
+    const base = baseAnalysisBeforeReflection ?? stripReflectionLayerMoments(currentAnalysis);
+    const layered = appendReflectionLayer(base, answerText);
+
+    currentReflectionAnswer = answerText;
+    currentReflectionLayered = true;
+    isEditingReflection = false;
+    baseAnalysisBeforeReflection = base;
+
+    if (activeEntryId && isKept) {
+      entries = updateEntryReflection(activeEntryId, answerText, true, layered);
+    }
+
+    paintOnMainCanvas(currentText, layered, currentTextureSeedOffset, {
+      animate: true,
+      kept: isKept,
+      revealPlacardAnimation: false,
+      collapseEditor: true,
+      pushHistory: false,
+      preserveBaseAnalysis: true,
+    });
+    renderArchive();
+    announce('Added your reflection as a new watercolor layer.');
+  };
+
+  reflectionAddLayerBtn.addEventListener('click', () => {
+    const trimmed = reflectionTextarea.value.trim();
+    if (!trimmed) {
+      reflectionEditorHint.textContent = 'Write a brief thought to add as a layer.';
+      reflectionEditorHint.hidden = false;
+      reflectionTextarea.focus();
+      return;
+    }
+    reflectionEditorHint.hidden = true;
+    applyReflectionLayerToPainting(trimmed);
+  });
+
+  reflectionUpgradeLayerBtn.addEventListener('click', () => {
+    if (!currentReflectionAnswer) {
+      return;
+    }
+    applyReflectionLayerToPainting(currentReflectionAnswer);
+  });
+
+  reflectionTextarea.addEventListener('input', () => {
+    if (!reflectionEditorHint.hidden && reflectionTextarea.value.trim().length > 0) {
+      reflectionEditorHint.hidden = true;
+    }
   });
 
   // Inline editable title interactions
@@ -2323,6 +3158,9 @@ export function mountJournalApp(root: HTMLElement): () => void {
       if (!discardConfirm.hidden) {
         hideDiscardConfirm();
         anotherButton.focus();
+      } else if (isEditingReflection) {
+        isEditingReflection = false;
+        updateReflectionResponseUi();
       } else if (pinnedRegionId !== null) {
         clearSpotlight(true);
       }
@@ -2337,6 +3175,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
 
     if (targetView === 'painted' && currentAnalysis) {
       hideDiscardConfirm();
+      hideClarifier();
       isImmersive = true;
       isEditorExpanded = false;
       syncImmersiveLayout();
@@ -2360,6 +3199,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
     // Return to writing view without leaving the app or losing typed words
     cancelHoverClearTimer();
     hideDiscardConfirm();
+    hideClarifier();
     if (currentPaintHandle) {
       currentPaintHandle.cancel();
       currentPaintHandle = null;
@@ -2424,6 +3264,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
   yesRightButton.addEventListener('click', () => {
     hasAcknowledgedUnderstanding = true;
     isSentencePickerOpen = false;
+    pendingEmphasizedQuote = null;
     updateCorrectionUi();
     announce('Glad it resonated with your day.');
   });
@@ -2431,21 +3272,53 @@ export function mountJournalApp(root: HTMLElement): () => void {
   for (const [tone, btn] of toneButtons.entries()) {
     btn.addEventListener('click', () => {
       const nextTone = currentCorrection?.toneShift === tone ? undefined : tone;
-      applyCorrection({
+      void applyCorrection({
         toneShift: nextTone,
         emphasizedQuote: currentCorrection?.emphasizedQuote,
+        emphasizedFeeling: currentCorrection?.emphasizedFeeling,
+        clarificationNote: currentCorrection?.clarificationNote,
       });
     });
   }
 
   emphasizeToggleButton.addEventListener('click', () => {
     isSentencePickerOpen = !isSentencePickerOpen;
+    if (!isSentencePickerOpen) {
+      pendingEmphasizedQuote = null;
+    }
     updateCorrectionUi();
+  });
+
+  feelingCustomApplyBtn.addEventListener('click', () => {
+    if (!pendingEmphasizedQuote) {
+      return;
+    }
+    const chosenQuote = pendingEmphasizedQuote;
+    const customNote = feelingCustomInput.value.trim() || undefined;
+    isSentencePickerOpen = false;
+    pendingEmphasizedQuote = null;
+    feelingCustomInput.value = '';
+    void applyCorrection({
+      toneShift: currentCorrection?.toneShift,
+      emphasizedQuote: chosenQuote,
+      clarificationNote: customNote,
+    });
+  });
+
+  feelingCustomInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      if (event.isComposing || event.keyCode === 229) {
+        return;
+      }
+      event.preventDefault();
+      feelingCustomApplyBtn.click();
+    }
   });
 
   resetCorrectionButton.addEventListener('click', () => {
     isSentencePickerOpen = false;
-    applyCorrection({});
+    pendingEmphasizedQuote = null;
+    void applyCorrection({});
   });
 
   // Voice dictation setup (strictly progressive enhancement)
@@ -2480,6 +3353,8 @@ export function mountJournalApp(root: HTMLElement): () => void {
         }
         textarea.value = joinTranscript(voiceBaseText, voiceFinalBuffer, interimText);
         textarea.removeAttribute('aria-invalid');
+        hideClearUndo();
+        syncClearTextButton();
         scheduleDraftSave();
       },
       onError: (message) => {
@@ -2493,10 +3368,62 @@ export function mountJournalApp(root: HTMLElement): () => void {
     });
   }
 
+  // Clear-text cross button & undo recovery
+  clearTextButton.addEventListener('click', () => {
+    const previous = textarea.value;
+    if (!previous) {
+      return;
+    }
+    voiceController?.stop();
+    if (draftSaveTimer !== null) {
+      window.clearTimeout(draftSaveTimer);
+      draftSaveTimer = null;
+    }
+    textarea.value = '';
+    clearDraft();
+    textarea.removeAttribute('aria-invalid');
+    setFormHint(null);
+    clarifiedText = null;
+    hideClarifier();
+    syncClearTextButton();
+
+    if (previous.trim().length >= 20) {
+      hideClearUndo();
+      lastClearedText = previous;
+      clearUndoBar.hidden = false;
+      clearUndoTimer = window.setTimeout(() => {
+        hideClearUndo();
+      }, 8000);
+      announce('Text cleared. Choose Undo to restore your draft.');
+    } else {
+      hideClearUndo();
+      announce('Text cleared.');
+    }
+
+    textarea.focus();
+  });
+
+  clearUndoButton.addEventListener('click', () => {
+    if (!lastClearedText) {
+      return;
+    }
+    const restored = lastClearedText;
+    hideClearUndo();
+    textarea.value = restored;
+    textarea.removeAttribute('aria-invalid');
+    setFormHint(null);
+    saveDraft(restored);
+    syncClearTextButton();
+    textarea.focus();
+    textarea.setSelectionRange(restored.length, restored.length);
+    announce('Restored cleared text.');
+  });
+
   // Form submit -> Paint my day
   form.addEventListener('submit', (event) => {
     event.preventDefault();
     voiceController?.stop();
+    hideClearUndo();
 
     const trimmed = textarea.value.trim();
     if (!trimmed) {
@@ -2512,40 +3439,88 @@ export function mountJournalApp(root: HTMLElement): () => void {
 
     const sameAsCurrent = currentAnalysis !== null && trimmed === currentText;
     const preserveKept = sameAsCurrent && isKept && activeEntryId !== null;
-    if (!sameAsCurrent) {
+
+    if (sameAsCurrent && currentAnalysis) {
+      const nextTextureOffset = currentTextureSeedOffset + 1;
+      if (preserveKept && activeEntryId) {
+        entries = updateEntryTextureSeed(activeEntryId, nextTextureOffset);
+      }
+      paintOnMainCanvas(trimmed, currentAnalysis, nextTextureOffset, {
+        animate: true,
+        kept: preserveKept,
+        revealPlacardAnimation: false,
+        collapseEditor: true,
+        pushHistory: true,
+        preserveBaseAnalysis: true,
+      });
+      renderArchive();
+      return;
+    }
+
+    void (async () => {
+      const reqSeq = activeRequestSeq + 1;
+      const { analysis, fellBackFromAi } = await resolveAnalysis(trimmed, undefined);
+      if (isAiListeningActive() && reqSeq !== activeRequestSeq) {
+        return;
+      }
+
+      if (fellBackFromAi) {
+        setFormHint('Gemini AI was unavailable; painted using local listening instead.');
+      }
+
+      // Show gentle non-blocking pre-paint clarifier only when genuinely uncertain in local mode
+      if (
+        !isAiListeningActive() &&
+        analysis.needsClarification &&
+        clarifiedText !== trimmed
+      ) {
+        pendingClarifyText = trimmed;
+        pendingClarifyAnalysis = analysis;
+        clarifierQuestion.textContent =
+          analysis.clarificationPrompt?.trim() ||
+          'Was today quietly ordinary, or was something heavier sitting underneath it?';
+        clarifierNoteInput.value = '';
+        clarifierPanel.hidden = false;
+        clarifierSkipBtn.focus();
+        announce(clarifierQuestion.textContent);
+        return;
+      }
+
       activeEntryId = null;
       currentCustomTitle = undefined;
       currentCorrection = undefined;
+      currentReflectionAnswer = undefined;
+      currentReflectionLayered = false;
+      isEditingReflection = false;
       currentEntryDateIso = new Date().toISOString();
       isSentencePickerOpen = false;
+      pendingEmphasizedQuote = null;
       hasAcknowledgedUnderstanding = false;
-    }
 
-    const analysis =
-      sameAsCurrent && currentAnalysis
-        ? currentAnalysis
-        : analyzeJournal(trimmed, currentCorrection);
-    const nextTextureOffset = sameAsCurrent ? currentTextureSeedOffset + 1 : 0;
-
-    if (preserveKept && activeEntryId) {
-      entries = updateEntryTextureSeed(activeEntryId, nextTextureOffset);
-    }
-
-    paintOnMainCanvas(trimmed, analysis, nextTextureOffset, {
-      animate: true,
-      kept: preserveKept,
-      revealPlacardAnimation: !sameAsCurrent,
-      collapseEditor: true,
-      pushHistory: true,
-    });
-    renderArchive();
+      paintOnMainCanvas(trimmed, analysis, 0, {
+        animate: true,
+        kept: false,
+        revealPlacardAnimation: true,
+        collapseEditor: true,
+        pushHistory: true,
+      });
+      renderArchive();
+    })();
   });
 
   // Clear inline validation state and autosave draft as the user types
   textarea.addEventListener('input', () => {
+    hideClearUndo();
+    syncClearTextButton();
     if (textarea.getAttribute('aria-invalid') === 'true' && textarea.value.trim().length > 0) {
       textarea.removeAttribute('aria-invalid');
       setFormHint(null);
+    }
+    if (clarifiedText !== null && textarea.value.trim() !== clarifiedText) {
+      clarifiedText = null;
+    }
+    if (!clarifierPanel.hidden && textarea.value.trim() !== pendingClarifyText) {
+      hideClarifier();
     }
     if (voiceController?.isListening()) {
       voiceBaseText = textarea.value;
@@ -2571,6 +3546,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
       return;
     }
     voiceController?.stop();
+    hideClarifier();
 
     const currentTrimmed = textarea.value.trim();
     let chosen = EXAMPLE_DAYS[exampleCursor % EXAMPLE_DAYS.length];
@@ -2582,13 +3558,19 @@ export function mountJournalApp(root: HTMLElement): () => void {
     }
 
     textarea.value = chosen.text;
+    hideClearUndo();
+    syncClearTextButton();
     textarea.removeAttribute('aria-invalid');
     setFormHint(null);
     activeEntryId = null;
     currentCustomTitle = undefined;
     currentCorrection = undefined;
+    currentReflectionAnswer = undefined;
+    currentReflectionLayered = false;
+    isEditingReflection = false;
     currentEntryDateIso = new Date().toISOString();
     isSentencePickerOpen = false;
+    pendingEmphasizedQuote = null;
     hasAcknowledgedUnderstanding = false;
 
     const analysis = analyzeJournal(chosen.text);
@@ -2597,6 +3579,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
       kept: false,
       revealPlacardAnimation: true,
       collapseEditor: true,
+      pushHistory: true,
     });
     renderArchive();
   });
@@ -2612,6 +3595,8 @@ export function mountJournalApp(root: HTMLElement): () => void {
       textureSeedOffset: currentTextureSeedOffset,
       customTitle: currentCustomTitle,
       correction: currentCorrection,
+      reflectionAnswer: currentReflectionAnswer,
+      reflectionLayered: currentReflectionLayered,
       existingId: activeEntryId,
     });
     entries = result.entries;
@@ -2633,17 +3618,12 @@ export function mountJournalApp(root: HTMLElement): () => void {
 
   keepButton.addEventListener('click', keepCurrentDay);
 
-  // Download artwork PNG (pure canvas only; never includes HTML pins)
+  // Download artwork PNG (pure canvas only, print-grade 2400x1800 default; never includes HTML pins)
   downloadButton.addEventListener('click', () => {
     if (!currentAnalysis) {
       return;
     }
-    const dataUrl = exportPaintingDataUrl(
-      currentAnalysis,
-      currentTextureSeedOffset,
-      1600,
-      1200,
-    );
+    const dataUrl = exportPaintingDataUrl(currentAnalysis, currentTextureSeedOffset);
     const link = document.createElement('a');
     link.href = dataUrl;
     link.download = `${slugifyFilename(getDisplayTitle())}.png`;
@@ -2653,7 +3633,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
     announce(`Downloaded ${getDisplayTitle()} as PNG.`);
   });
 
-  // Dated archival gallery postcard PNG (portrait 4:5 mat; never includes HTML pins)
+  // Dated archival gallery postcard PNG (print-grade 2400x3000 default; never includes HTML pins)
   postcardButton.addEventListener('click', () => {
     if (!currentAnalysis) {
       return;
@@ -2664,8 +3644,6 @@ export function mountJournalApp(root: HTMLElement): () => void {
       dateLabel: formatPostcardDate(currentEntryDateIso),
       compositionSeed: currentAnalysis.seed,
       textureSeedOffset: currentTextureSeedOffset,
-      width: 1400,
-      height: 1750,
     });
     const link = document.createElement('a');
     link.href = dataUrl;
@@ -2691,12 +3669,14 @@ export function mountJournalApp(root: HTMLElement): () => void {
       revealPlacardAnimation: false,
       collapseEditor: true,
       pushHistory: false,
+      preserveBaseAnalysis: true,
     });
   });
 
   const resetWorkspaceForNewDay = (): void => {
     cancelHoverClearTimer();
     hideDiscardConfirm();
+    hideClarifier();
     if (currentPaintHandle) {
       currentPaintHandle.cancel();
       currentPaintHandle = null;
@@ -2709,21 +3689,29 @@ export function mountJournalApp(root: HTMLElement): () => void {
     }
 
     clearDraft();
+    hideClearUndo();
+    clarifiedText = null;
     textarea.value = '';
+    syncClearTextButton();
     textarea.removeAttribute('aria-invalid');
     setFormHint(null);
 
     currentText = '';
     currentAnalysis = null;
+    baseAnalysisBeforeReflection = null;
     currentTextureSeedOffset = 0;
     currentCustomTitle = undefined;
     currentCorrection = undefined;
+    currentReflectionAnswer = undefined;
+    currentReflectionLayered = false;
+    isEditingReflection = false;
     currentEntryDateIso = new Date().toISOString();
     activeEntryId = null;
     isKept = false;
     isImmersive = false;
     isEditorExpanded = true;
     isSentencePickerOpen = false;
+    pendingEmphasizedQuote = null;
     hasAcknowledgedUnderstanding = false;
 
     syncImmersiveLayout();
@@ -2765,6 +3753,56 @@ export function mountJournalApp(root: HTMLElement): () => void {
   discardCancelButton.addEventListener('click', () => {
     hideDiscardConfirm();
     anotherButton.focus();
+  });
+
+  // Opt-in Gemini AI Listening drawer controls
+  aiSettingsToggle.addEventListener('click', () => {
+    isAiDrawerOpen = !isAiDrawerOpen;
+    syncPrivacyAndAiUi();
+    if (isAiDrawerOpen) {
+      aiEnabledCheckbox.focus();
+    }
+  });
+
+  aiSaveButton.addEventListener('click', () => {
+    const enteredKey = aiKeyInput.value.trim();
+    const wantsEnabled = aiEnabledCheckbox.checked;
+    if (wantsEnabled && !enteredKey) {
+      setBackupStatus('Paste a Gemini API key to turn on AI listening, or uncheck to stay local.');
+      aiKeyInput.focus();
+      return;
+    }
+    aiSettings = saveAiSettings({ enabled: wantsEnabled, apiKey: enteredKey });
+    syncPrivacyAndAiUi();
+    const msg = isAiListeningActive()
+      ? 'Saved. Deeper AI listening is now on.'
+      : 'Saved. Deeper AI listening is off.';
+    setBackupStatus(msg);
+    announce(msg);
+  });
+
+  aiEnabledCheckbox.addEventListener('change', () => {
+    const enteredKey = aiKeyInput.value.trim();
+    if (!aiEnabledCheckbox.checked) {
+      aiSettings = saveAiSettings({ enabled: false, apiKey: enteredKey });
+      syncPrivacyAndAiUi();
+      setBackupStatus('Deeper AI listening is off. Everything stays on your device.');
+      announce('Deeper AI listening turned off.');
+    } else if (enteredKey) {
+      aiSettings = saveAiSettings({ enabled: true, apiKey: enteredKey });
+      syncPrivacyAndAiUi();
+      setBackupStatus('Deeper AI listening is on.');
+      announce('Deeper AI listening turned on.');
+    } else {
+      aiKeyInput.focus();
+    }
+  });
+
+  aiClearButton.addEventListener('click', () => {
+    aiSettings = clearAiApiKey();
+    syncPrivacyAndAiUi();
+    setBackupStatus('Cleared saved Gemini API key. Listening is local only.');
+    announce('Cleared Gemini API key.');
   });
 
   // JSON backup export & import
@@ -2820,6 +3858,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
   if (restoredDraft) {
     textarea.value = restoredDraft;
   }
+  syncClearTextButton();
   replaceHistoryView('write', false);
   syncImmersiveLayout();
   drawBlankPaper();
@@ -2864,6 +3903,9 @@ export function mountJournalApp(root: HTMLElement): () => void {
     cancelHoverClearTimer();
     if (draftSaveTimer !== null) {
       window.clearTimeout(draftSaveTimer);
+    }
+    if (clearUndoTimer !== null) {
+      window.clearTimeout(clearUndoTimer);
     }
     if (currentPaintHandle) {
       currentPaintHandle.cancel();

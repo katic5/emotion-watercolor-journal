@@ -78,6 +78,8 @@ function makeMoment(overrides: Partial<ExperienceMoment> = {}): ExperienceMoment
     headline: overrides.headline ?? `Quiet ${emotion}`,
     explanation: overrides.explanation ?? `The entry lingered with ${emotion}.`,
     quote: overrides.quote ?? 'the evening grew quiet',
+    source: overrides.source,
+    isReflectionLayer: overrides.isReflectionLayer,
   };
 }
 
@@ -116,6 +118,10 @@ function makeAnalysis(overrides: Partial<EmotionAnalysis> = {}): EmotionAnalysis
     confidence: overrides.confidence,
     primaryState: overrides.primaryState,
     sarcasmDetected: overrides.sarcasmDetected,
+    emotionalCenter: overrides.emotionalCenter,
+    needsClarification: overrides.needsClarification,
+    clarificationPrompt: overrides.clarificationPrompt,
+    interpretationSource: overrides.interpretationSource,
   };
 }
 
@@ -1480,5 +1486,266 @@ describe('v5.1 / v5.2 Pigment & rationale deduplication, muted/distress register
 
     expect(handle.getRegions()).toHaveLength(3);
     expect(elapsedMs).toBeLessThan(250);
+  });
+});
+
+describe('v6 Emotional geometry (grief absence, interpenetrating tension, culmination, interrupted, suppressed anger) & evolving reflection glaze', () => {
+  it('renders grief absence, piano culmination, and ordinary errands as three unmistakable visual worlds', () => {
+    const griefPlan = directComposition(
+      makeAnalysis({
+        primary: 'melancholy',
+        primaryState: 'grief',
+        valence: -0.68,
+        suggestedComposition: 'solitude',
+        emotionalCenter: 'I put one back in the cupboard',
+        moments: [
+          makeMoment({
+            id: 'g1',
+            role: 'dominant',
+            emotion: 'melancholy',
+            state: 'grief',
+            motif: 'missing-someone',
+            position: 0.5,
+            weight: 0.65,
+            quote: 'It has been six months since Dad died.',
+          }),
+          makeMoment({
+            id: 'g2',
+            role: 'supporting',
+            emotion: 'melancholy',
+            state: 'loneliness',
+            motif: 'missing-someone',
+            position: 0.9,
+            weight: 0.35,
+            quote: 'I put one back in the cupboard.',
+          }),
+        ],
+        seed: 6001,
+      })
+    );
+
+    const pianoPlan = directComposition(
+      makeAnalysis({
+        primary: 'joy',
+        primaryState: 'pride',
+        valence: 0.72,
+        relationship: 'culmination',
+        suggestedComposition: 'ascent',
+        emotionalCenter: 'She clapped',
+        moments: [
+          makeMoment({
+            id: 'p1',
+            role: 'dominant',
+            emotion: 'joy',
+            state: 'pride',
+            motif: 'achievement-light',
+            position: 0.3,
+            weight: 0.55,
+            quote: 'I finally played the whole piece on the piano without stopping.',
+          }),
+          makeMoment({
+            id: 'p2',
+            role: 'supporting',
+            emotion: 'gratitude',
+            state: 'tenderness',
+            motif: 'family-warmth',
+            position: 0.9,
+            weight: 0.45,
+            quote: 'She clapped.',
+          }),
+        ],
+        seed: 6002,
+      })
+    );
+
+    const errandsPlan = directComposition(
+      makeAnalysis({
+        primary: 'calm',
+        primaryState: 'ambivalence',
+        confidence: 0.24,
+        needsClarification: true,
+        valence: 0,
+        suggestedComposition: 'solitude',
+        moments: [
+          makeMoment({
+            id: 'er1',
+            role: 'dominant',
+            emotion: 'calm',
+            state: 'ambivalence',
+            position: 0.5,
+            weight: 1,
+            quote: 'Bought milk. Did laundry. Took the bus home.',
+          }),
+        ],
+        seed: 6003,
+      })
+    );
+
+    // 1. Grief: conspicuous raw-paper void between heavy left indigo/umber presence & pale distant right echo
+    expect(griefPlan.regions[0].bounds.cx).toBeLessThan(0.36);
+    expect(griefPlan.regions[1].bounds.cx).toBeGreaterThan(0.72);
+    expect(griefPlan.drips.length).toBeGreaterThanOrEqual(2);
+    expect(griefPlan.tendrils.length).toBeGreaterThanOrEqual(2);
+    expect(griefPlan.blooms.some((b) => b.pigmentId === 'natural_indigo')).toBe(true);
+
+    // 2. Piano culmination: grounded warm earth rising into concentrated golden light + rose_madder witness
+    expect(pianoPlan.blooms.some((b) => b.pigmentId === 'nickel_azo_gold')).toBe(true);
+    expect(pianoPlan.flatWashes.some((w) => w.pigmentId === 'rose_madder')).toBe(true);
+    expect(pianoPlan.drips.length).toBe(0);
+
+    // 3. Errands: light neutral slate/sand wash with zero drips, tendrils, or sunlit gold
+    expect(errandsPlan.regions[0].pigmentId).toBe('paynes_slate');
+    expect(errandsPlan.drips.length).toBe(0);
+    expect(errandsPlan.tendrils.length).toBe(0);
+    expect(errandsPlan.blooms.some((b) => b.pigmentId === 'nickel_azo_gold')).toBe(false);
+    expect(errandsPlan.regions[0].pigmentId).not.toBe(griefPlan.regions[0].pigmentId);
+    expect(errandsPlan.regions[0].pigmentId).not.toBe(pianoPlan.regions[0].pigmentId);
+  });
+
+  it('paints simultaneous joy & heartbreak as interpenetrating vibrant identities, not sequential passage', () => {
+    const sisterPlan = directComposition(
+      makeAnalysis({
+        primary: 'excitement',
+        primaryState: 'anticipation',
+        relationship: 'coexisting-tension',
+        suggestedComposition: 'passage',
+        moments: [
+          makeMoment({
+            id: 'sis-joy',
+            role: 'dominant',
+            emotion: 'excitement',
+            state: 'anticipation',
+            position: 0.25,
+            weight: 0.52,
+            quote: 'I am thrilled my sister got the job abroad.',
+          }),
+          makeMoment({
+            id: 'sis-grief',
+            role: 'supporting',
+            emotion: 'melancholy',
+            state: 'grief',
+            motif: 'family-warmth',
+            position: 0.65,
+            weight: 0.48,
+            quote: 'I am heartbroken that she is leaving.',
+          }),
+        ],
+        seed: 6010,
+      })
+    );
+
+    // Never collapses coexisting-tension into left-to-right sequential passage
+    expect(sisterPlan.compositionId).not.toBe('passage');
+    const [rJoy, rGrief] = sisterPlan.regions;
+    // Radiant gold + deep indigo held together (family-warmth NEVER overrides grief into Rose Madder or domestic hearth copy!)
+    expect(['quinacridone_gold', 'nickel_azo_gold', 'yellow_ochre']).toContain(rJoy.pigmentId);
+    expect(rGrief.pigmentId).toBe('natural_indigo');
+    expect(rGrief.visualRationale.toLowerCase()).not.toContain('closeness of home and family');
+    expect(rJoy.pigmentId).not.toBe(rGrief.pigmentId);
+    // Both sweeping washes cross the center seam (0.5) from opposite corners to interpenetrate!
+    const joyWash = sisterPlan.flatWashes.find((w) => w.regionId === rJoy.id);
+    const griefWash = sisterPlan.flatWashes.find((w) => w.regionId === rGrief.id);
+    expect(joyWash).toBeDefined();
+    expect(griefWash).toBeDefined();
+    expect(joyWash!.p0.x).toBeGreaterThan(0.9);
+    expect(joyWash!.p2.x).toBeLessThan(0.45);
+    expect(griefWash!.p0.x).toBeLessThan(0.1);
+    expect(griefWash!.p2.x).toBeGreaterThan(0.55);
+  });
+
+  it('paints interrupted happiness as a broad warm wash cut abruptly by a sharp dark intrusion, and suppressed anger under a pale veil', () => {
+    const interruptedPlan = directComposition(
+      makeAnalysis({
+        primary: 'joy',
+        relationship: 'interrupted',
+        suggestedComposition: 'collision',
+        moments: [
+          makeMoment({ id: 'warm', role: 'supporting', emotion: 'joy', state: 'contentment', position: 0.25, weight: 0.48 }),
+          makeMoment({ id: 'shock', role: 'dominant', emotion: 'anxiety', state: 'overwhelm', position: 0.85, weight: 0.52 }),
+        ],
+        seed: 6020,
+      })
+    );
+
+    const warmWash = interruptedPlan.flatWashes.find((w) => w.regionId === 'region-1');
+    const darkIntrusion = interruptedPlan.flatWashes.find((w) => w.regionId === 'region-2');
+    expect(warmWash).toBeDefined();
+    expect(darkIntrusion).toBeDefined();
+    expect(warmWash!.wetness).toBeGreaterThan(0.8);
+    expect(darkIntrusion!.capillary).toBeGreaterThan(0.85);
+    expect(darkIntrusion!.wetness).toBeLessThan(0.55);
+    expect(interruptedPlan.dryBrushes.length).toBeGreaterThanOrEqual(1);
+    expect(interruptedPlan.splatters.length).toBeGreaterThan(30);
+
+    const suppressedAnger = directComposition(
+      makeAnalysis({
+        primary: 'frustration',
+        primaryState: 'anger',
+        dimensions: makeDimensions({ energy: 0.32, control: 0.78, pace: 0.34, intensity: 0.62 }),
+        suggestedComposition: 'collision',
+        moments: [makeMoment({ id: 'sup', emotion: 'frustration', state: 'anger', weight: 1 })],
+        seed: 6021,
+      })
+    );
+    expect(suppressedAnger.blooms.some((b) => b.pigmentId === 'oxblood_crimson')).toBe(true);
+    expect(suppressedAnger.flatWashes.some((w) => w.pigmentId === 'warm_sand_sienna')).toBe(true);
+    expect(suppressedAnger.splatters.length).toBe(0);
+  });
+
+  it('evolves an existing painting with an added isReflectionLayer glaze without reshuffling earlier regions', () => {
+    const baseAnalysis = makeAnalysis({
+      primary: 'calm',
+      relationship: 'chronological-shift',
+      suggestedComposition: 'passage',
+      moments: [
+        makeMoment({ id: 'm1', role: 'supporting', emotion: 'anxiety', state: 'overwhelm', position: 0.15, weight: 0.34 }),
+        makeMoment({ id: 'm2', role: 'dominant', emotion: 'calm', state: 'relief', position: 0.55, weight: 0.38 }),
+        makeMoment({ id: 'm3', role: 'accent', emotion: 'gratitude', state: 'tenderness', position: 0.88, weight: 0.28 }),
+      ],
+      seed: 6030,
+    });
+
+    const evolvedAnalysis: EmotionAnalysis = {
+      ...baseAnalysis,
+      moments: [
+        ...baseAnalysis.moments,
+        makeMoment({
+          id: 'moment-reflection',
+          role: 'accent',
+          emotion: 'hope',
+          state: 'pride',
+          position: 1,
+          weight: 0.22,
+          headline: 'Quiet steadiness looking back',
+          explanation: 'Stepping back showed how much steadier you stayed than you realized.',
+          quote: 'I handled the afternoon better than I gave myself credit for.',
+          isReflectionLayer: true,
+        }),
+      ],
+    };
+
+    const basePlan = directComposition(baseAnalysis);
+    const evolvedPlan = directComposition(evolvedAnalysis);
+
+    expect(basePlan.regions).toHaveLength(3);
+    expect(evolvedPlan.regions).toHaveLength(4);
+
+    // Every original region's spatial anchor, pigment, and timing stay intact (zero reshuffling!)
+    for (let i = 0; i < 3; i++) {
+      expect(evolvedPlan.regions[i].bounds).toEqual(basePlan.regions[i].bounds);
+      expect(evolvedPlan.regions[i].pigmentId).toBe(basePlan.regions[i].pigmentId);
+      expect(evolvedPlan.regions[i].startT).toBe(basePlan.regions[i].startT);
+    }
+
+    // The 4th region is the luminous over-glaze with a unique deduplicated pigment & late reveal
+    const reflRegion = evolvedPlan.regions[3];
+    expect(reflRegion.isReflectionLayer).toBe(true);
+    expect(reflRegion.startT).toBeGreaterThanOrEqual(0.65);
+    expect(new Set(evolvedPlan.regions.map((r) => r.pigmentId)).size).toBe(4);
+    expect(reflRegion.visualRationale.toLowerCase()).toContain('reflection');
+    expect(reflRegion.visualRationale).not.toContain('—');
+    expect(reflRegion.visualRationale).not.toContain(' – ');
+    expect(evolvedPlan.flatWashes.some((w) => w.regionId === reflRegion.id)).toBe(true);
+    expect(hitTestPaintedRegion(evolvedPlan.regions, reflRegion.bounds.cx, reflRegion.bounds.cy)).not.toBeNull();
   });
 });

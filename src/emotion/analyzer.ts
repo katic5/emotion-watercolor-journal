@@ -103,6 +103,10 @@ const SARCASTIC_PRAISE_ENTRIES: readonly IndexedPhrase[] = [
   'another great day',
   'everything went exactly as planned',
   'went exactly as planned',
+  'best day ever',
+  'living the dream',
+  'just my luck',
+  'love that for me',
 ].map((phrase) => ({
   entry: {
     phrase,
@@ -702,7 +706,8 @@ function analyzeClause(
   segment: ClauseSegment,
   clauseIndex: number,
   sentenceIsSarcastic: boolean,
-  sentenceHasUnfulfilledLoss = false
+  sentenceHasUnfulfilledLoss = false,
+  entryNegatesLoneliness = false
 ): ClauseAnalysis {
   const scores = createZeroScores();
   const suppressed = new Set<EmotionId>();
@@ -876,6 +881,31 @@ function analyzeClause(
     // Suppress warm social gratitude/joy when the clause describes betrayal or relational rupture
     if (clauseHasRupture && warmSocialWords.has(w)) {
       continue;
+    }
+
+    // Chosen solitude guard: "alone" inside a content/peaceful clause or after "not lonely" is calm solitude, NOT melancholy
+    if (w === 'alone') {
+      const hasPositiveSolitude =
+        entryNegatesLoneliness ||
+        tokens.some((t) =>
+          ['content', 'contented', 'peaceful', 'relaxed', 'happy', 'glad', 'enjoy', 'enjoyed', 'comfortable', 'perfectly', 'fine', 'calm', 'good'].includes(
+            t.lower
+          )
+        );
+      if (hasPositiveSolitude) {
+        accumulateVad(EMOTION_VAD.calm, 0.45, false);
+        applyCueWeights(
+          { calm: 0.45 },
+          { negated: false, strongNegation: false, multiplier: 1.0 },
+          scores,
+          suppressed,
+          evidence,
+          clauseIndex,
+          tok.start,
+          tok.end
+        );
+        continue;
+      }
     }
 
     // Do not read "settled" as peaceful calm when grief/sorrow/heaviness is what settled over the writer
@@ -1731,6 +1761,10 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
       confidence: emptyExp.confidence,
       primaryState: emptyExp.primaryState,
       sarcasmDetected: false,
+      interpretationSource: 'local',
+      ...(emptyExp.emotionalCenter ? { emotionalCenter: emptyExp.emotionalCenter } : {}),
+      ...(emptyExp.needsClarification ? { needsClarification: emptyExp.needsClarification } : {}),
+      ...(emptyExp.clarificationPrompt ? { clarificationPrompt: emptyExp.clarificationPrompt } : {}),
       ...(emptyExp.reflectiveQuestion ? { reflectiveQuestion: emptyExp.reflectiveQuestion } : {}),
     };
   }
@@ -1753,12 +1787,18 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
     return UNFULFILLED_LOSS_PATTERNS.some((pat) => padded.includes(pat));
   });
 
+  const entryNegatesLoneliness =
+    /\b(?:not|never|no longer|hardly|wasn't|isn't|aren't|don't feel|didn't feel)\s+(?:feeling\s+)?(?:lonely|sad|depressed|miserable)\b/i.test(
+      normText
+    );
+
   const clauseAnalyses = clauses.map((seg, idx) =>
     analyzeClause(
       seg,
       idx,
       sentenceSarcasmFlags[seg.sentenceIndex] ?? false,
-      sentenceUnfulfilledLossFlags[seg.sentenceIndex] ?? false
+      sentenceUnfulfilledLossFlags[seg.sentenceIndex] ?? false,
+      entryNegatesLoneliness
     )
   );
   const allTokens = clauses.flatMap((c) => c.tokens);
@@ -1906,6 +1946,13 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
         4
       );
 
+  // If user answered a clarifier or gave a freeform note alongside their correction,
+  // analyze that short clarification note locally so experience.ts can honor it cleanly.
+  const clarificationParsed =
+    correction?.clarificationNote && correction.clarificationNote.trim().length >= 2
+      ? analyzeJournal(correction.clarificationNote.trim())
+      : undefined;
+
   if (isNeutral) {
     const neutralEmotions: EmotionScore[] = [
       {
@@ -1936,11 +1983,12 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
       sarcasmDetected: false,
       rawConfidence,
       correction,
+      clarificationAnalysis: clarificationParsed,
     });
     return {
-      primary: 'calm',
-      emotions: neutralEmotions,
-      valence: -0.02,
+      primary: neutralExp.adjustedPrimary ?? 'calm',
+      emotions: neutralExp.adjustedEmotions ?? neutralEmotions,
+      valence: neutralExp.adjustedValence ?? -0.02,
       arousal: neutralExp.adjustedArousal ?? neutralArousal,
       complexity: neutralExp.adjustedComplexity ?? 0,
       arc: neutralArc,
@@ -1957,6 +2005,10 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
       confidence: neutralExp.confidence,
       primaryState: neutralExp.primaryState,
       sarcasmDetected: false,
+      interpretationSource: 'local',
+      ...(neutralExp.emotionalCenter ? { emotionalCenter: neutralExp.emotionalCenter } : {}),
+      ...(neutralExp.needsClarification !== undefined ? { needsClarification: neutralExp.needsClarification } : {}),
+      ...(neutralExp.clarificationPrompt ? { clarificationPrompt: neutralExp.clarificationPrompt } : {}),
       ...(neutralExp.reflectiveQuestion ? { reflectiveQuestion: neutralExp.reflectiveQuestion } : {}),
     };
   }
@@ -2065,17 +2117,19 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
     sarcasmDetected,
     rawConfidence,
     correction,
+    clarificationAnalysis: clarificationParsed,
   });
 
   const finalEmotions = exp.adjustedEmotions ?? emotions;
   const finalPrimary = exp.adjustedPrimary ?? primary;
+  const finalValence = exp.adjustedValence ?? valence;
   const finalArousal = exp.adjustedArousal ?? arousal;
   const finalComplexity = exp.adjustedComplexity ?? complexity;
 
   return {
     primary: finalPrimary,
     emotions: finalEmotions,
-    valence,
+    valence: finalValence,
     arousal: finalArousal,
     complexity: finalComplexity,
     arc,
@@ -2092,6 +2146,138 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
     confidence: exp.confidence,
     primaryState: exp.primaryState,
     sarcasmDetected,
+    interpretationSource: 'local',
+    ...(exp.emotionalCenter ? { emotionalCenter: exp.emotionalCenter } : {}),
+    ...(exp.needsClarification !== undefined ? { needsClarification: exp.needsClarification } : {}),
+    ...(exp.clarificationPrompt ? { clarificationPrompt: exp.clarificationPrompt } : {}),
     ...(exp.reflectiveQuestion ? { reflectiveQuestion: exp.reflectiveQuestion } : {}),
+  };
+}
+
+/**
+ * Evolve an existing painting with a follow-up answer to the closing reflection question (#101).
+ * Preserves `baseAnalysis.seed` and original moments intact while glazing a new translucent
+ * `isReflectionLayer: true` moment over the painting.
+ */
+export function appendReflectionLayer(
+  baseAnalysis: EmotionAnalysis,
+  reflectionAnswer: string
+): EmotionAnalysis {
+  const trimmed = typeof reflectionAnswer === 'string' ? reflectionAnswer.trim() : '';
+  if (!trimmed) {
+    return baseAnalysis;
+  }
+
+  const reflAnalysis = analyzeJournal(trimmed);
+  const reflDom = reflAnalysis.moments[0];
+  const reflEmotion: EmotionId = reflAnalysis.primary;
+  const reflState = reflAnalysis.primaryState ?? reflDom?.state ?? 'contentment';
+  const reflQuote = truncateQuoteCleanly(trimmed, 130);
+
+  // Preserve original non-reflection moments (replacing any previous reflection layer cleanly)
+  const originalMoments = baseAnalysis.moments
+    .filter((m) => !m.isReflectionLayer && m.id !== 'moment-reflection')
+    .slice(0, 3);
+
+  const origSum = originalMoments.reduce((s, m) => s + Math.max(0.05, m.weight), 0) || 1;
+  const reflWeight = 0.24;
+  const origScale = 1 - reflWeight;
+
+  const preservedMoments = originalMoments.map((m) => ({
+    ...m,
+    weight: roundTo((Math.max(0.05, m.weight) / origSum) * origScale, 4),
+  }));
+
+  const existingHeadlines = new Set(preservedMoments.map((m) => m.headline.toLowerCase()));
+  const baseHeadline = sanitizeNoDashes(reflDom?.headline ?? 'Follow-up reflection');
+  const reflHeadline = existingHeadlines.has(baseHeadline.toLowerCase())
+    ? `Reflecting back: ${baseHeadline.charAt(0).toLowerCase()}${baseHeadline.slice(1)}`
+    : baseHeadline;
+
+  const existingExplanations = new Set([
+    baseAnalysis.reflection.toLowerCase(),
+    ...preservedMoments.map((m) => m.explanation.toLowerCase()),
+  ]);
+  let reflExplanation = sanitizeNoDashes(
+    reflDom?.explanation && !existingExplanations.has(reflDom.explanation.toLowerCase())
+      ? reflDom.explanation
+      : `Looking back on your day, this added note brings a translucent layer of ${reflDom?.landingTone ?? reflState} into view.`
+  );
+  if (existingExplanations.has(reflExplanation.toLowerCase())) {
+    reflExplanation = sanitizeNoDashes(
+      `Your follow-up reflection adds a fresh contemplative layer centered on ${reflDom?.landingTone ?? reflState}.`
+    );
+  }
+
+  const reflectionMoment = {
+    id: 'moment-reflection',
+    role: 'accent' as const,
+    position: 0.96,
+    emotion: reflEmotion,
+    state: reflState,
+    ...(reflDom?.motif ? { motif: reflDom.motif } : {}),
+    weight: reflWeight,
+    intensity: roundTo(clamp(Math.max(0.48, reflAnalysis.emotions[0]?.intensity ?? 0.56), 0.35, 0.95), 4),
+    headline: reflHeadline,
+    explanation: reflExplanation,
+    quote: reflQuote,
+    confidence: reflAnalysis.confidence ?? 0.65,
+    eventSummary: reflDom?.eventSummary ?? 'a follow-up reflection on the day',
+    landingTone: reflDom?.landingTone ?? reflState,
+    source: reflDom?.source ?? ('explicit' as const),
+    isReflectionLayer: true,
+  };
+
+  const nextMoments = [...preservedMoments, reflectionMoment];
+  const weightRem = roundTo(1 - nextMoments.reduce((s, m) => s + m.weight, 0), 4);
+  if (nextMoments.length > 0) {
+    nextMoments[0].weight = roundTo(nextMoments[0].weight + weightRem, 4);
+  }
+
+  // Gently fold reflection nuance into states & emotions without erasing the original day
+  const nextStates = baseAnalysis.states.includes(reflState)
+    ? [...baseAnalysis.states]
+    : [...baseAnalysis.states.slice(0, 3), reflState];
+
+  let nextEmotions = baseAnalysis.emotions.map((e) => ({ ...e }));
+  const hasReflEmo = nextEmotions.some((e) => e.id === reflEmotion);
+  if (!hasReflEmo && nextEmotions.length < 4 && reflAnalysis.confidence && reflAnalysis.confidence > 0.34) {
+    const addedWeight = 0.14;
+    const emoSum = nextEmotions.reduce((s, e) => s + e.weight, 0) || 1;
+    nextEmotions = nextEmotions.map((e) => ({
+      ...e,
+      weight: roundTo((e.weight / emoSum) * (1 - addedWeight), 4),
+    }));
+    nextEmotions.push({
+      id: reflEmotion,
+      label: EMOTION_LABELS[reflEmotion],
+      weight: addedWeight,
+      intensity: reflectionMoment.intensity,
+      headline: reflHeadline,
+      explanation: reflExplanation,
+      quote: reflQuote,
+    });
+    const emoRem = roundTo(1 - nextEmotions.reduce((s, e) => s + e.weight, 0), 4);
+    nextEmotions[0].weight = roundTo(nextEmotions[0].weight + emoRem, 4);
+  }
+
+  return {
+    ...baseAnalysis,
+    emotions: nextEmotions,
+    states: nextStates,
+    moments: nextMoments,
+    complexity: roundTo(clamp(baseAnalysis.complexity + 0.08, 0, 1), 4),
+    dimensions: {
+      ...baseAnalysis.dimensions,
+      clarity: roundTo(clamp(baseAnalysis.dimensions.clarity + 0.08, 0, 1), 4),
+      resolution: roundTo(
+        clamp(
+          baseAnalysis.dimensions.resolution + (reflAnalysis.valence >= 0 ? 0.1 : -0.04),
+          0,
+          1
+        ),
+        4
+      ),
+    },
   };
 }

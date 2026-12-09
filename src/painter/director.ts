@@ -58,6 +58,7 @@ export interface PaintedRegion {
   };
   readonly startT: number;
   readonly endT: number;
+  readonly isReflectionLayer?: boolean;
 }
 
 /**
@@ -509,7 +510,9 @@ function resolveRelationship(
     rel === 'singular-focus' ||
     rel === 'harmonic-resonance' ||
     rel === 'chronological-shift' ||
-    rel === 'coexisting-tension'
+    rel === 'coexisting-tension' ||
+    rel === 'culmination' ||
+    rel === 'interrupted'
   ) {
     return rel;
   }
@@ -527,7 +530,10 @@ function resolveMoments(
 ): ExperienceMoment[] {
   const rawMoments = (analysis as Partial<EmotionAnalysis>).moments;
   if (Array.isArray(rawMoments) && rawMoments.length > 0) {
-    const valid = rawMoments.filter((m) => m && m.emotion in EMOTION_PALETTES).slice(0, 3);
+    const validAll = rawMoments.filter((m) => m && m.emotion in EMOTION_PALETTES);
+    const baseValid = validAll.filter((m) => !m.isReflectionLayer).slice(0, 3);
+    const reflectionValid = validAll.filter((m) => Boolean(m.isReflectionLayer)).slice(0, 1);
+    const valid = [...baseValid, ...reflectionValid];
     if (valid.length > 0) {
       const sum =
         valid.reduce(
@@ -536,8 +542,10 @@ function resolveMoments(
         ) || 1;
       return valid.map((m, idx) => ({
         ...m,
-        id: m.id || `moment-${idx + 1}`,
-        role: m.role || (idx === 0 ? 'dominant' : idx === 1 ? 'supporting' : 'accent'),
+        id: m.id || (m.isReflectionLayer ? 'moment-reflection' : `moment-${idx + 1}`),
+        role: m.isReflectionLayer
+          ? 'accent'
+          : m.role || (idx === 0 ? 'dominant' : idx === 1 ? 'supporting' : 'accent'),
         position: clamp(
           m.position,
           0,
@@ -547,6 +555,7 @@ function resolveMoments(
         weight: (Number.isFinite(m.weight) && m.weight > 0 ? m.weight : 0.33) / sum,
         intensity: clamp(m.intensity, 0.1, 1, 0.6),
         quote: m.quote || '',
+        isReflectionLayer: m.isReflectionLayer ? true : undefined,
       }));
     }
   }
@@ -612,17 +621,24 @@ function resolveCompositionId(
   relationship: EmotionalRelationship,
   dimensions: ExperienceDimensions,
   isLowConfAmbivalence = false,
-  isShortDistress = false
+  isShortDistress = false,
+  isGriefAbsence = false
 ): CompositionId {
   const suggested = (analysis as Partial<EmotionAnalysis>).suggestedComposition;
   if (isShortDistress && suggested === 'stillness') {
     return analysis.primary === 'anxiety' ? 'labyrinth' : 'descent';
+  }
+  if (relationship === 'coexisting-tension' && suggested === 'passage') {
+    return 'descent';
   }
   if (suggested && VALID_COMPOSITIONS.has(suggested)) {
     return suggested;
   }
   if (isLowConfAmbivalence) return 'solitude';
   if (isShortDistress) return analysis.primary === 'anxiety' ? 'labyrinth' : 'descent';
+  if (relationship === 'culmination') return 'ascent';
+  if (relationship === 'interrupted') return 'collision';
+  if (isGriefAbsence) return 'solitude';
 
   const leadState = analysis.primaryState ?? moments[0]?.state;
   if (leadState === 'anger') return dimensions.conflict > 0.72 ? 'fracture' : 'collision';
@@ -806,13 +822,32 @@ const UNIVERSAL_PIGMENT_FALLBACKS: readonly PigmentId[] = [
   'quinacridone_gold',
 ];
 
+function isNegativeHeavyMoment(moment: ExperienceMoment): boolean {
+  return (
+    moment.emotion === 'melancholy' ||
+    moment.emotion === 'anxiety' ||
+    moment.emotion === 'frustration' ||
+    moment.state === 'grief' ||
+    moment.state === 'loneliness' ||
+    moment.state === 'anger' ||
+    moment.state === 'exasperation' ||
+    moment.state === 'shame' ||
+    moment.state === 'guilt' ||
+    moment.state === 'disappointment' ||
+    moment.state === 'envy' ||
+    moment.state === 'overwhelm' ||
+    moment.state === 'tension'
+  );
+}
+
 function chooseUniqueMomentPigment(
   moment: ExperienceMoment,
   role: 'dominant' | 'supporting' | 'accent',
   compRng: Rng,
   usedPigments: Set<PigmentId>,
   isLowConfAmbivalence: boolean,
-  isShortDistress: boolean
+  isShortDistress: boolean,
+  relationship: EmotionalRelationship = 'singular-focus'
 ): PigmentId {
   const candidates: PigmentId[] = [];
   const pushUnique = (...ids: PigmentId[]): void => {
@@ -842,8 +877,19 @@ function chooseUniqueMomentPigment(
       pushUnique('natural_indigo', 'sepia_umber', 'paynes_slate', 'prussian_steel');
     }
   } else {
-    if (moment.motif === 'achievement-light') {
+    if (moment.motif === 'achievement-light' && !isNegativeHeavyMoment(moment)) {
       pushUnique('nickel_azo_gold', 'quinacridone_gold', 'starlight_gold', 'yellow_ochre');
+    }
+    if (
+      relationship === 'coexisting-tension' &&
+      !isNegativeHeavyMoment(moment) &&
+      (moment.emotion === 'joy' ||
+        moment.emotion === 'excitement' ||
+        moment.emotion === 'hope' ||
+        moment.state === 'anticipation' ||
+        moment.state === 'pride')
+    ) {
+      pushUnique('quinacridone_gold', 'nickel_azo_gold', 'yellow_ochre', 'pyrrol_coral');
     }
     if (moment.motif === 'work-rhythm') {
       if (moment.state === 'anger') {
@@ -854,7 +900,7 @@ function chooseUniqueMomentPigment(
         pushUnique('yellow_ochre', 'quinacridone_gold', 'warm_sand_sienna');
       }
     }
-    if (moment.motif === 'family-warmth') {
+    if (moment.motif === 'family-warmth' && !isNegativeHeavyMoment(moment)) {
       if (moment.state === 'tenderness') {
         pushUnique('rose_madder', 'yellow_ochre', 'venetian_terracotta');
       } else if (moment.emotion === 'joy') {
@@ -1031,9 +1077,39 @@ const MOTIF_RATIONALES: Record<LifeMotifId, readonly [RationaleBuilder, Rational
 };
 
 const COEXISTING_RATIONALES: readonly [RationaleBuilder, RationaleBuilder, RationaleBuilder] = [
-  (p) => `${p} claims its own broad territory on the sheet so this feeling stays whole beside its counterpart.`,
-  (p) => `Layered ${p} holds an opposing mineral anchor across the canvas, refusing to dissolve into the surrounding wash.`,
-  (p) => `A concentrated vein of ${p} rests along the boundary between territories without flattening their contrast.`,
+  (p) => `${p} sweeps across its own vivid territory while interpenetrating its counterpart along a luminous shared seam.`,
+  (p) => `Layered ${p} holds an opposing mineral identity across the canvas, crossing the center without dissolving into grey.`,
+  (p) => `A concentrated vein of ${p} bridges the boundary between both simultaneous feelings while keeping their contrast intact.`,
+];
+
+const REFLECTION_LAYER_RATIONALES: readonly [RationaleBuilder, RationaleBuilder, RationaleBuilder] = [
+  (p) => `A luminous reflection over-glaze of ${p} settles gently across the existing washes, evolving the painting with what you added.`,
+  (p) => `Translucent ${p} blooms softly over the earlier mineral layers as a contemplative reflection glaze.`,
+  (p) => `An added veil of ${p} glides across open grain to hold the second look you wrote back to yourself.`,
+];
+
+const GRIEF_ABSENCE_RATIONALES: readonly [RationaleBuilder, RationaleBuilder, RationaleBuilder] = [
+  (p) => `Deep mineral ${p} gathers heavily to one side beside a conspicuous empty stretch of bare cotton paper to hold what is missing.`,
+  (p) => `A pale, receding trace of ${p} rests far across the open paper void like an echo left behind after something has gone.`,
+  (p) => `Granulated ${p} anchors the lower margin with slow gravity runs while leaving the upper space conspicuously bare.`,
+];
+
+const CULMINATION_RATIONALES: readonly [RationaleBuilder, RationaleBuilder, RationaleBuilder] = [
+  (p) => `Grounded preparatory washes gather steadily into a concentrated warm glow of ${p}, marking hard-won light emerging on the sheet.`,
+  (p) => `Translucent ${p} blooms luminously around the rising golden core, holding the warmth of being seen in a crowning moment.`,
+  (p) => `Soft layered ${p} opens upward from measured earth tones toward bright upper cotton paper.`,
+];
+
+const INTERRUPTED_RATIONALES: readonly [RationaleBuilder, RationaleBuilder, RationaleBuilder] = [
+  (p) => `A broad, glowing wash of ${p} opens softly across the paper before an abrupt darker current cuts across its edge.`,
+  (p) => `A razor-sharp dark intrusion of ${p} slices diagonally into the warm field with crisp capillary bite and flung spray.`,
+  (p) => `Concentrated ${p} marks the sudden seam where an unhurried warm expanse met abrupt disruption.`,
+];
+
+const SUPPRESSED_ANGER_RATIONALES: readonly [RationaleBuilder, RationaleBuilder, RationaleBuilder] = [
+  (p) => `A dense, burning core of ${p} stays tightly contained beneath a pale, composed translucent veil across the surface.`,
+  (p) => `Compressed wet-on-dry ${p} pigment grips the interior paper grain with dark capillary heat held firmly in check.`,
+  (p) => `Restrained ${p} layers press inward under a flat muted wash, keeping raw tension visible beneath control.`,
 ];
 
 const STATE_RATIONALES: Partial<
@@ -1173,6 +1249,15 @@ function rationaleSkeleton(sentence: string, pigmentName: string): string {
   return sentence.split(pigmentName).join('{PIGMENT}').toLowerCase().trim();
 }
 
+interface RationaleFlags {
+  readonly isLowConfAmbivalence: boolean;
+  readonly isShortDistress: boolean;
+  readonly isGriefAbsence: boolean;
+  readonly isCulmination: boolean;
+  readonly isInterrupted: boolean;
+  readonly isSuppressedAnger: boolean;
+}
+
 function buildVisualRationale(
   compositionId: CompositionId,
   moment: ExperienceMoment,
@@ -1182,8 +1267,7 @@ function buildVisualRationale(
   territory: Territory,
   marks: RegionMarkSummary,
   usedRationaleKeys: Set<string>,
-  isLowConfAmbivalence: boolean,
-  isShortDistress: boolean
+  flags: RationaleFlags
 ): string {
   const orderedCandidates: RationaleBuilder[] = [];
 
@@ -1194,16 +1278,35 @@ function buildVisualRationale(
     }
   };
 
-  if (isLowConfAmbivalence) {
+  if (moment.isReflectionLayer) {
+    pushRotated(REFLECTION_LAYER_RATIONALES);
+  } else if (flags.isLowConfAmbivalence) {
     pushRotated(LOW_CONF_AMBIVALENCE_RATIONALES);
-  } else if (isShortDistress) {
+  } else if (flags.isShortDistress) {
     pushRotated(SHORT_DISTRESS_RATIONALES);
   } else {
-    if (moment.motif) {
-      pushRotated(MOTIF_RATIONALES[moment.motif]);
+    if (flags.isSuppressedAnger) {
+      pushRotated(SUPPRESSED_ANGER_RATIONALES);
+    }
+    if (flags.isGriefAbsence) {
+      pushRotated(GRIEF_ABSENCE_RATIONALES);
+    }
+    if (flags.isCulmination) {
+      pushRotated(CULMINATION_RATIONALES);
+    }
+    if (flags.isInterrupted) {
+      pushRotated(INTERRUPTED_RATIONALES);
     }
     if (relationship === 'coexisting-tension') {
       pushRotated(COEXISTING_RATIONALES);
+    }
+    const isPositiveOnlyMotif =
+      moment.motif === 'family-warmth' ||
+      moment.motif === 'achievement-light' ||
+      moment.motif === 'reading-solitude' ||
+      moment.motif === 'love-intertwine';
+    if (moment.motif && !(isPositiveOnlyMotif && isNegativeHeavyMoment(moment))) {
+      pushRotated(MOTIF_RATIONALES[moment.motif]);
     }
     const statePool = STATE_RATIONALES[moment.state];
     if (statePool) {
@@ -1289,15 +1392,124 @@ function assignMomentTerritories(
   compositionId: CompositionId,
   moments: readonly ExperienceMoment[],
   relationship: EmotionalRelationship,
-  compRng: Rng
+  compRng: Rng,
+  isGriefAbsence = false,
+  isCulmination = false
 ): Territory[] {
   const n = moments.length;
 
-  // Simultaneous conflicting emotions: commanding opposing/vertical territories at full strength!
+  // Grief / ritual absence ("two cups for tea... Dad died... put one back"):
+  // Heavy mineral presence anchored off-center beside a conspicuous empty raw-paper void + pale distant echo!
+  if (isGriefAbsence && relationship !== 'coexisting-tension') {
+    return moments.map((m, idx) => {
+      if (idx === 0) {
+        return {
+          cx: 0.27 + compRng.range(-0.03, 0.03),
+          cy: 0.62 + compRng.range(-0.03, 0.03),
+          rx: 0.27,
+          ry: 0.25,
+        };
+      }
+      if (idx === 1 && (m.motif === 'missing-someone' || n === 2)) {
+        return {
+          cx: 0.8 + compRng.range(-0.03, 0.03),
+          cy: 0.3 + compRng.range(-0.03, 0.03),
+          rx: 0.16,
+          ry: 0.14,
+        };
+      }
+      return {
+        cx: 0.24 + compRng.range(-0.03, 0.03),
+        cy: 0.8 + compRng.range(-0.02, 0.02),
+        rx: 0.22,
+        ry: 0.16,
+      };
+    });
+  }
+
+  // Quiet Accomplishment / Culmination (e.g. piano piece + "She clapped"):
+  // Grounded preparation gathering into concentrated warm golden light cradled by tender witness!
+  if (isCulmination && relationship !== 'coexisting-tension') {
+    return moments.map((m, idx) => {
+      const isWitness =
+        m.state === 'tenderness' ||
+        m.state === 'intimacy' ||
+        m.motif === 'family-warmth' ||
+        m.emotion === 'gratitude';
+      if (n === 1) {
+        return {
+          cx: 0.56 + compRng.range(-0.03, 0.03),
+          cy: 0.46 + compRng.range(-0.03, 0.03),
+          rx: 0.3,
+          ry: 0.24,
+        };
+      }
+      if (isWitness && idx > 0) {
+        return {
+          cx: 0.66 + compRng.range(-0.03, 0.03),
+          cy: 0.36 + compRng.range(-0.03, 0.03),
+          rx: 0.28,
+          ry: 0.22,
+        };
+      }
+      if (idx === 0) {
+        return {
+          cx: 0.44 + compRng.range(-0.03, 0.03),
+          cy: 0.56 + compRng.range(-0.03, 0.03),
+          rx: 0.3,
+          ry: 0.24,
+        };
+      }
+      if (idx === 1) {
+        return {
+          cx: 0.64 + compRng.range(-0.03, 0.03),
+          cy: 0.38 + compRng.range(-0.03, 0.03),
+          rx: 0.28,
+          ry: 0.22,
+        };
+      }
+      return { cx: 0.28, cy: 0.68, rx: 0.2, ry: 0.18 };
+    });
+  }
+
+  // Happiness interrupted by bad news: broad open warm field cut abruptly by a sharp dark intrusion!
+  if (relationship === 'interrupted' && n >= 2) {
+    return moments.map((m, idx) => {
+      const isIntrusion =
+        idx > 0 &&
+        (m.emotion === 'frustration' ||
+          m.emotion === 'anxiety' ||
+          m.emotion === 'melancholy' ||
+          m.state === 'anger' ||
+          m.state === 'grief' ||
+          m.state === 'disappointment' ||
+          m.state === 'overwhelm' ||
+          m.state === 'tension' ||
+          idx === 1);
+      if (!isIntrusion && idx === 0) {
+        return {
+          cx: 0.36 + compRng.range(-0.03, 0.03),
+          cy: 0.48 + compRng.range(-0.03, 0.03),
+          rx: 0.36,
+          ry: 0.28,
+        };
+      }
+      if (isIntrusion && idx === 1) {
+        return {
+          cx: 0.72 + compRng.range(-0.03, 0.03),
+          cy: 0.56 + compRng.range(-0.03, 0.03),
+          rx: 0.24,
+          ry: 0.24,
+        };
+      }
+      return { cx: 0.54, cy: 0.52, rx: 0.2, ry: 0.18 };
+    });
+  }
+
+  // Simultaneous conflicting emotions: commanding opposing/interpenetrating territories at full strength!
   if (
     relationship === 'coexisting-tension' &&
     n >= 2 &&
-    compositionId !== 'passage' &&
     compositionId !== 'fracture' &&
     compositionId !== 'collision'
   ) {
@@ -1336,7 +1548,8 @@ function assignMomentTerritories(
       });
     }
 
-    // Exhausted + relaxed or dual tension: bold left/lower heavy anchor vs expansive right opening field
+    // Simultaneous joy & heartbreak (e.g. sister leaving for dream job):
+    // Two vibrant contrasting identities sweeping across a glowing interpenetrating diagonal seam!
     return moments.map((m, idx) => {
       const isHeavy =
         m.state === 'fatigue' ||
@@ -1354,21 +1567,21 @@ function assignMomentTerritories(
         m.emotion === 'frustration';
       if (isHeavy) {
         return {
-          cx: 0.32 + compRng.range(-0.04, 0.04),
-          cy: 0.62 + compRng.range(-0.04, 0.04),
-          rx: 0.28,
+          cx: 0.34 + compRng.range(-0.04, 0.04),
+          cy: 0.64 + compRng.range(-0.04, 0.04),
+          rx: 0.32,
           ry: 0.24,
         };
       }
       if (idx <= 1) {
         return {
-          cx: 0.7 + compRng.range(-0.04, 0.04),
-          cy: 0.46 + compRng.range(-0.04, 0.04),
-          rx: 0.3,
+          cx: 0.66 + compRng.range(-0.04, 0.04),
+          cy: 0.36 + compRng.range(-0.04, 0.04),
+          rx: 0.32,
           ry: 0.24,
         };
       }
-      return { cx: 0.52, cy: 0.28, rx: 0.2, ry: 0.16 };
+      return { cx: 0.52, cy: 0.26, rx: 0.2, ry: 0.16 };
     });
   }
 
@@ -1616,14 +1829,18 @@ export function directComposition(
   const emotions = normalizeEmotions(analysis);
   const arc = normalizeArc(analysis, emotions);
   const dimensions = defaultDimensions(analysis);
-  const moments = resolveMoments(analysis, emotions, arc);
+  const allMoments = resolveMoments(analysis, emotions, arc);
+  const baseMoments = allMoments.filter((m) => !m.isReflectionLayer);
+  const reflectionMoments = allMoments.filter((m) => Boolean(m.isReflectionLayer));
+  const moments = baseMoments.length > 0 ? baseMoments : allMoments;
   const relationship = resolveRelationship(analysis, moments, arc);
 
   const isLowConfAmbivalence =
-    (analysis.primaryState === 'ambivalence' ||
+    Boolean(analysis.needsClarification) ||
+    ((analysis.primaryState === 'ambivalence' ||
       (moments.length === 1 && moments[0].state === 'ambivalence')) &&
-    analysis.confidence !== undefined &&
-    analysis.confidence <= 0.35;
+      analysis.confidence !== undefined &&
+      analysis.confidence <= 0.35);
 
   const isShortDistress =
     !isLowConfAmbivalence &&
@@ -1640,13 +1857,39 @@ export function directComposition(
       analysis.primaryState === 'shame' ||
       analysis.primaryState === 'guilt');
 
+  const isGriefAbsence =
+    !isLowConfAmbivalence &&
+    relationship !== 'coexisting-tension' &&
+    (analysis.primaryState === 'grief' ||
+      moments.some((m) => m.state === 'grief') ||
+      (moments.some((m) => m.motif === 'missing-someone') && analysis.valence <= -0.15));
+
+  const isCulmination =
+    !isLowConfAmbivalence &&
+    !isGriefAbsence &&
+    relationship !== 'coexisting-tension' &&
+    (relationship === 'culmination' ||
+      (moments.some((m) => m.state === 'pride' || m.motif === 'achievement-light') &&
+        moments.some(
+          (m) => m.state === 'tenderness' || m.state === 'intimacy' || m.motif === 'family-warmth'
+        )));
+
+  const isInterrupted = !isLowConfAmbivalence && relationship === 'interrupted' && moments.length >= 2;
+
+  const isSuppressedAngerEntry =
+    !isLowConfAmbivalence &&
+    !isShortDistress &&
+    (dimensions.energy <= 0.4 && dimensions.control >= 0.62 ||
+      dimensions.pace <= 0.35 && dimensions.control >= 0.68);
+
   const compositionId = resolveCompositionId(
     analysis,
     moments,
     relationship,
     dimensions,
     isLowConfAmbivalence,
-    isShortDistress
+    isShortDistress,
+    isGriefAbsence
   );
 
   const rawSeed = options.compositionSeed ?? analysis.seed;
@@ -1660,7 +1903,15 @@ export function directComposition(
   const compRng = createRng(compositionSeed);
   const texRng = createRng(textureSeed);
 
-  const territories = assignMomentTerritories(compositionId, moments, relationship, compRng);
+  // Assign territories strictly on baseMoments so appending a reflection glaze NEVER reshuffles earlier regions!
+  const baseTerritories = assignMomentTerritories(
+    compositionId,
+    moments,
+    relationship,
+    compRng,
+    isGriefAbsence,
+    isCulmination
+  );
 
   const animOrderIndices = moments.map((_, idx) => idx);
   if (compositionId === 'passage' || relationship === 'chronological-shift') {
@@ -1676,17 +1927,18 @@ export function directComposition(
   });
 
   const usedPigments = new Set<PigmentId>();
-  const regions: PaintedRegion[] = moments.map((moment, idx) => {
+  const baseRegions: PaintedRegion[] = moments.map((moment, idx) => {
     const pigmentId = chooseUniqueMomentPigment(
       moment,
       moment.role,
       compRng,
       usedPigments,
       isLowConfAmbivalence,
-      isShortDistress
+      isShortDistress,
+      relationship
     );
     const pigment = getPigment(pigmentId);
-    const territory = territories[idx];
+    const territory = baseTerritories[idx];
     const timing = slotTiming.get(idx) ?? { startT: 0.04, endT: 0.88 };
     return {
       id: `region-${idx + 1}`,
@@ -1711,6 +1963,64 @@ export function directComposition(
       endT: timing.endT,
     };
   });
+
+  // Derive reflection glaze territory & pigment using an isolated RNG so base regions stay bit-for-bit identical!
+  const reflRng = createRng((compositionSeed ^ 0x51f15e) >>> 0);
+  const reflectionTerritories: Territory[] = reflectionMoments.map(() => {
+    const meanX =
+      baseTerritories.reduce((sum, t) => sum + t.cx, 0) / Math.max(1, baseTerritories.length);
+    const meanY =
+      baseTerritories.reduce((sum, t) => sum + t.cy, 0) / Math.max(1, baseTerritories.length);
+    const rcx = clamp(
+      (meanX < 0.5 ? meanX + 0.24 : meanX - 0.24) + reflRng.range(-0.04, 0.04),
+      0.24,
+      0.76
+    );
+    const rcy = clamp(
+      (meanY > 0.52 ? meanY - 0.22 : meanY + 0.2) + reflRng.range(-0.04, 0.04),
+      0.24,
+      0.76
+    );
+    return { cx: rcx, cy: rcy, rx: 0.26, ry: 0.22 };
+  });
+
+  const reflectionRegions: PaintedRegion[] = reflectionMoments.map((moment, rIdx) => {
+    const pigmentId = chooseUniqueMomentPigment(
+      moment,
+      'accent',
+      reflRng,
+      usedPigments,
+      false,
+      false
+    );
+    const pigment = getPigment(pigmentId);
+    const territory = reflectionTerritories[rIdx];
+    return {
+      id: `region-${baseRegions.length + rIdx + 1}`,
+      momentId: moment.id,
+      role: 'accent',
+      emotion: moment.emotion,
+      state: moment.state,
+      motif: moment.motif,
+      pigmentId,
+      pigmentName: pigment.name,
+      headline: moment.headline,
+      explanation: moment.explanation,
+      visualRationale: '',
+      quote: moment.quote,
+      bounds: {
+        cx: territory.cx,
+        cy: territory.cy,
+        rx: territory.rx,
+        ry: territory.ry,
+      },
+      startT: 0.66,
+      endT: 0.96,
+      isReflectionLayer: true,
+    };
+  });
+
+  const regions = baseRegions;
 
   const fracture: FractureLine | undefined =
     compositionId === 'fracture'
@@ -2160,92 +2470,114 @@ export function directComposition(
       return;
     }
 
-    // Special monumental coexisting-tension treatment (e.g. Graduation + Missing Father):
-    // Radiant golden soak-stain sky above vs brooding dark mineral lower abyss below!
-    if (
-      relationship === 'coexisting-tension' &&
-      regions.length >= 2 &&
-      compositionId !== 'passage' &&
-      compositionId !== 'fracture' &&
-      compositionId !== 'collision'
-    ) {
-      const isUpperLight = cy < 0.42;
-      if (isUpperLight) {
-        // Luminous Frankenthaler/Turner golden veil entering softly from upper-center & spilling off top-right!
+    // =========================================================================
+    // v6 EMOTIONAL GEOMETRY ARCHITECTURES (Grief Absence, Culmination,
+    // Interrupted Intrusion, Suppressed Anger, Interpenetrating Coexisting Tension)
+    // =========================================================================
+
+    // 1. Grief / Ritual Absence ("two cups for tea... Dad died... put one back"):
+    // Heavy brooding natural_indigo/sepia_umber presence anchoring the left margin beside a
+    // CONSPICUOUS EMPTY RAW-PAPER VOID and a faint receding echo across the gap!
+    if (isGriefAbsence) {
+      const isDistantEchoSlot = cx > 0.6;
+      if (isDistantEchoSlot) {
+        pushBloom(
+          region,
+          'atmosphere',
+          region.pigmentId,
+          cx,
+          cy,
+          0.14,
+          0.11,
+          0.14,
+          0.28,
+          0.95,
+          0.22,
+          0.66,
+          0.26,
+          Math.PI * 0.5,
+          0.54
+        );
         pushFlatWash(
           region,
           region.pigmentId,
-          { x: 0.04, y: 0.34 },
-          { x: 0.56, y: 0.14 },
-          { x: 1.18, y: 0.2 },
-          0.26,
-          0.36,
-          0.38,
-          0.92,
-          -1,
-          0.36,
-          0.34,
-          0.18,
-          0.38,
-          0
-        );
-        pushBloom(region, 'focal', 'nickel_azo_gold', cx, cy, 0.28, 0.16, -0.14, 0.58, 0.88, 0.34, 0.3, 0.14, Math.PI * 0.5, 0.68);
-        pushBloom(region, 'atmosphere', 'starlight_gold', cx + 0.16, cy - 0.04, 0.32, 0.2, -0.1, 0.3, 0.94, 0.16, 0.22, 0.24, Math.PI * 0.5, 0.5);
-        wetStrokes.push(
-          makeSmoothCurveStroke(
-            wetId++,
-            region.id,
-            region.emotion,
-            moment.position,
-            cx + 0.02,
-            cy + 0.03,
-            -0.2,
-            0.42,
-            -0.14,
-            0.04,
-            concentratePigment(washRgb, 0.16),
-            washRgb,
-            0.024,
-            0.34,
-            0.88,
-            region.startT + 0.28,
-            Math.min(0.88, region.endT),
-            texRng,
-            true
-          )
+          { x: cx - 0.1, y: cy + 0.04 },
+          { x: cx + 0.02, y: cy - 0.02 },
+          { x: cx + 0.14, y: cy + 0.02 },
+          0.08,
+          0.11,
+          0.2,
+          0.96,
+          0,
+          0.14,
+          0.58,
+          0.16,
+          0.32,
+          0.3
         );
       } else {
-        // Monumental brooding Zao Wou-Ki dark mineral abyss sweeping off left & bottom-right edges + drips!
+        // Monumental heavy presence bleeding off the left/lower-left edge, halting cleanly
+        // before the conspicuous empty cotton-paper void on the right!
         pushFlatWash(
           region,
           region.pigmentId,
-          { x: -0.16, y: 0.72 },
-          { x: 0.44, y: 0.64 },
-          { x: 1.16, y: 0.88 },
-          0.38,
-          0.32,
-          0.46,
-          0.86,
+          { x: -0.14, y: 0.44 },
+          { x: 0.14, y: 0.6 },
+          { x: 0.42, y: 0.78 },
+          0.42,
+          0.3,
+          0.56,
+          0.84,
           1,
-          0.62,
-          0.8,
+          0.66,
+          0.86,
           0.18,
-          0.46,
+          0.48,
           0
         );
-        pushBloom(region, 'focal', altPigment, cx - 0.06, cy, 0.28, 0.18, 0.1, 0.6, 0.8, 0.64, 0.82, 0.14, -Math.PI * 0.52, 0.78);
-        pushBloom(region, 'pool', deepPigment, cx - 0.14, cy + 0.06, 0.16, 0.12, -0.12, 0.82, 0.74, 0.72, 0.86, 0.24, -Math.PI * 0.45, 0.7);
-        // Translucent gravity drips falling softly off the deep indigo edge
-        pushDrip(region, cx - 0.16, cy + 0.04, 0.18, 0.006, deepRgb, 0.36, 0);
-        pushDrip(region, cx + 0.02, cy + 0.06, 0.15, 0.005, inkRgb, 0.3, 0.3);
-        // Quiet vertical weeping ink filaments rising gently toward the golden light above
-        for (let k = 0; k < 4; k++) {
-          const sx = clamp(cx - 0.22 + k * 0.13 + compRng.range(-0.02, 0.02), 0.1, 0.88);
-          const sy = compRng.range(0.46, 0.58);
+        pushBloom(
+          region,
+          'focal',
+          'sepia_umber',
+          cx - 0.02,
+          cy + 0.06,
+          0.22,
+          0.18,
+          -0.16,
+          0.62,
+          0.8,
+          0.64,
+          0.88,
+          0.14,
+          0.12,
+          0.78
+        );
+        pushBloom(
+          region,
+          'pool',
+          'natural_indigo',
+          cx - 0.06,
+          cy + 0.1,
+          0.14,
+          0.11,
+          -0.1,
+          0.84,
+          0.72,
+          0.76,
+          0.9,
+          0.24,
+          0.1,
+          0.74
+        );
+        pushDrip(region, cx - 0.05, cy + 0.08, 0.2, 0.006, deepRgb, 0.4, 0.1);
+        pushDrip(region, cx + 0.07, cy + 0.12, 0.16, 0.005, inkRgb, 0.32, 0.35);
+        for (let k = 0; k < 3; k++) {
+          const sx = clamp(0.14 + k * 0.09 + compRng.range(-0.015, 0.015), 0.08, 0.38);
+          const sy = compRng.range(0.28, 0.44);
           const pts = fitCurveWithinMargin(
             Array.from({ length: 10 }, (_, s) => {
               const u = s / 9;
-              return { x: sx + Math.sin(u * Math.PI * 1.8 + k) * 0.01, y: sy + 0.28 * u };
+              return { x: sx + Math.sin(u * Math.PI * 1.6 + k) * 0.01, y: sy + 0.3 * u };
             }),
             0.05
           );
@@ -2260,14 +2592,685 @@ export function directComposition(
             inkColor: inkRgb,
             haloColor: haloRgb,
             stemWidthNorm: 0.0022,
-            haloRadiusNorm: 0.03,
-            haloOpacity: 0.36,
+            haloRadiusNorm: 0.032,
+            haloOpacity: 0.38,
             hasWisps: true,
-            startT: clamp(region.startT + 0.34 + k * 0.04, 0.36, 0.76),
+            startT: clamp(region.startT + 0.34 + k * 0.05, 0.36, 0.76),
             endT: Math.min(0.94, region.endT),
             seed: texRng.int(1, 1_000_000),
           });
         }
+        // When solo grief region, place the faint receding echo across the conspicuous empty paper void
+        if (regions.length === 1) {
+          pushBloom(
+            region,
+            'atmosphere',
+            'french_ultramarine',
+            0.82,
+            0.3,
+            0.12,
+            0.095,
+            0.18,
+            0.24,
+            0.95,
+            0.2,
+            0.64,
+            0.36,
+            Math.PI * 0.5,
+            0.52
+          );
+        }
+      }
+      return;
+    }
+
+    // 2. Quiet Accomplishment / Culmination ("played the whole piece on piano... She clapped"):
+    // Grounded preparatory undertone gradually concentrating into glowing warm golden-amber light
+    // softly cradled by luminous rose-madder warmth!
+    if (isCulmination) {
+      const isWitnessSlot =
+        idx > 0 &&
+        (region.state === 'tenderness' ||
+          region.state === 'intimacy' ||
+          region.motif === 'family-warmth' ||
+          region.emotion === 'gratitude');
+      if (isWitnessSlot || idx === 1) {
+        // Luminous staining Rose Madder + Quinacridone Gold halo cradling the emerging light
+        pushFlatWash(
+          region,
+          'rose_madder',
+          { x: 0.42, y: 0.56 },
+          { x: cx, y: cy },
+          { x: 1.08, y: 0.14 },
+          0.26,
+          0.34,
+          0.42,
+          0.95,
+          -1,
+          0.2,
+          0.3,
+          0.08,
+          0.3,
+          0.08
+        );
+        pushBloom(
+          region,
+          'focal',
+          region.pigmentId,
+          cx,
+          cy,
+          0.24,
+          0.18,
+          -0.24,
+          0.5,
+          0.94,
+          0.22,
+          0.3,
+          0.18,
+          -0.3,
+          0.48
+        );
+        pushBloom(
+          region,
+          'atmosphere',
+          'quinacridone_gold',
+          cx + 0.08,
+          cy - 0.06,
+          0.26,
+          0.18,
+          -0.2,
+          0.34,
+          0.96,
+          0.16,
+          0.24,
+          0.28,
+          -0.2,
+          0.42
+        );
+        wetStrokes.push(
+          makeSmoothCurveStroke(
+            wetId++,
+            region.id,
+            region.emotion,
+            moment.position,
+            cx - 0.02,
+            cy + 0.04,
+            -0.44,
+            0.38,
+            -0.16,
+            0.04,
+            concentratePigment(getPigment('rose_madder').previewRgb, 0.18),
+            washRgb,
+            0.022,
+            0.34,
+            0.9,
+            region.startT + 0.3,
+            Math.min(0.9, region.endT),
+            texRng,
+            true
+          )
+        );
+      } else {
+        // Grounded lower-left preparatory sand/earth mist gathering into concentrated glowing gold core!
+        pushFlatWash(
+          region,
+          'warm_sand_sienna',
+          { x: -0.08, y: 0.84 },
+          { x: 0.24, y: 0.68 },
+          { x: 0.58, y: 0.48 },
+          0.3,
+          0.22,
+          0.32,
+          0.92,
+          1,
+          0.24,
+          0.54,
+          0.18,
+          0.44,
+          0
+        );
+        pushFlatWash(
+          region,
+          'yellow_ochre',
+          { x: 0.18, y: 0.68 },
+          { x: cx + 0.04, y: cy - 0.02 },
+          { x: 0.88, y: 0.24 },
+          0.2,
+          0.3,
+          0.48,
+          0.88,
+          -1,
+          0.34,
+          0.44,
+          0.14,
+          0.42,
+          0.12
+        );
+        pushBloom(
+          region,
+          'pool',
+          'nickel_azo_gold',
+          cx + 0.06,
+          cy - 0.06,
+          0.2,
+          0.16,
+          -0.28,
+          0.74,
+          0.86,
+          0.34,
+          0.32,
+          0.2,
+          -0.3,
+          0.58
+        );
+        pushBloom(
+          region,
+          'atmosphere',
+          'starlight_gold',
+          cx + 0.12,
+          cy - 0.1,
+          0.3,
+          0.2,
+          -0.22,
+          0.36,
+          0.95,
+          0.14,
+          0.24,
+          0.3,
+          -0.25,
+          0.44
+        );
+      }
+      return;
+    }
+
+    // 3. Happiness Interrupted by Bad News:
+    // Broad glowing warm wash abruptly cut into by a sharp-edged dark mineral intrusion!
+    if (isInterrupted) {
+      const isIntrusionSlot =
+        idx > 0 &&
+        (region.emotion === 'frustration' ||
+          region.emotion === 'anxiety' ||
+          region.emotion === 'melancholy' ||
+          region.state === 'anger' ||
+          region.state === 'grief' ||
+          region.state === 'disappointment' ||
+          region.state === 'overwhelm' ||
+          region.state === 'tension' ||
+          idx === 1);
+      if (!isIntrusionSlot) {
+        // Broad open warm soak-stain washing gently across the left & upper-center sheet
+        pushFlatWash(
+          region,
+          region.pigmentId,
+          { x: -0.12, y: 0.62 },
+          { x: 0.34, y: 0.4 },
+          { x: 0.78, y: 0.44 },
+          0.42,
+          0.32,
+          0.46,
+          0.92,
+          -1,
+          0.26,
+          0.42,
+          0.12,
+          0.38,
+          0
+        );
+        pushBloom(
+          region,
+          'focal',
+          altPigment,
+          cx,
+          cy - 0.02,
+          0.26,
+          0.2,
+          -0.14,
+          0.52,
+          0.9,
+          0.28,
+          0.38,
+          0.14,
+          Math.PI * 0.4,
+          0.56
+        );
+      } else {
+        // Razor-sharp wet-on-dry dark mineral wedge slashing abruptly into the warm wash!
+        const intrudePigment: PigmentId =
+          region.state === 'anger' || region.emotion === 'frustration'
+            ? 'oxblood_crimson'
+            : 'paynes_slate';
+        pushFlatWash(
+          region,
+          intrudePigment,
+          { x: 1.14, y: 0.34 },
+          { x: 0.76, y: 0.5 },
+          { x: 0.44, y: 0.6 },
+          0.34,
+          0.16,
+          0.74,
+          0.42,
+          1,
+          0.95,
+          0.84,
+          0.36,
+          0.74,
+          0.12
+        );
+        pushBloom(
+          region,
+          'pool',
+          deepPigment,
+          0.56,
+          0.54,
+          0.16,
+          0.12,
+          -0.44,
+          0.86,
+          0.44,
+          0.95,
+          0.86,
+          0.2,
+          2.6,
+          0.88
+        );
+        wetStrokes.push(
+          makeSmoothCurveStroke(
+            wetId++,
+            region.id,
+            region.emotion,
+            moment.position,
+            0.66,
+            0.52,
+            -2.66,
+            0.46,
+            -0.12,
+            0.04,
+            inkRgb,
+            deepRgb,
+            0.032,
+            0.66,
+            0.52,
+            region.startT + 0.24,
+            Math.min(0.86, region.endT),
+            texRng,
+            true
+          )
+        );
+        const [is0, ic0, ie0] = fitCurveWithinMargin(
+          [
+            { x: 0.88, y: 0.4 },
+            { x: 0.64, y: 0.52 },
+            { x: 0.42, y: 0.6 },
+          ],
+          0.06
+        );
+        dryBrushes.push({
+          id: dryId++,
+          regionId: region.id,
+          emotion: region.emotion,
+          arcPosition: moment.position,
+          start: is0,
+          control: ic0,
+          end: ie0,
+          color: inkRgb,
+          widthNorm: 0.064,
+          bristles: 17,
+          opacity: 0.46,
+          startT: region.startT + 0.28,
+          endT: Math.min(0.9, region.endT),
+          seed: texRng.int(1, 1_000_000),
+        });
+        pushSplatterCloud(region, 0.56, 0.54, 0.28, 88, -2.66);
+      }
+      return;
+    }
+
+    // 4. Suppressed Anger (high control + low outward kinetic energy):
+    // Deep concentrated dark oxblood/slate mineral core glimpsed underneath a pale composed surface veil!
+    if (region.state === 'anger' && isSuppressedAngerEntry) {
+      pushBloom(
+        region,
+        'pool',
+        'oxblood_crimson',
+        cx,
+        cy + 0.02,
+        0.15,
+        0.115,
+        -0.18,
+        0.88,
+        0.48,
+        0.94,
+        0.84,
+        0.06,
+        -0.2,
+        0.82
+      );
+      pushBloom(
+        region,
+        'focal',
+        'paynes_slate',
+        cx + 0.03,
+        cy + 0.03,
+        0.12,
+        0.095,
+        0.2,
+        0.78,
+        0.5,
+        0.92,
+        0.86,
+        0.14,
+        2.8,
+        0.78
+      );
+      // Restrained pale translucent surface veil holding the burning core beneath
+      pushFlatWash(
+        region,
+        'warm_sand_sienna',
+        { x: 0.08, y: cy - 0.02 },
+        { x: 0.5, y: cy },
+        { x: 0.92, y: cy - 0.01 },
+        0.22,
+        0.2,
+        0.24,
+        0.94,
+        0,
+        0.16,
+        0.46,
+        0.24,
+        0.48,
+        0.24
+      );
+      const [ss, sc, se] = fitCurveWithinMargin(
+        [
+          { x: cx - 0.14, y: cy + 0.02 },
+          { x: cx, y: cy - 0.01 },
+          { x: cx + 0.14, y: cy + 0.02 },
+        ],
+        0.08
+      );
+      dryBrushes.push({
+        id: dryId++,
+        regionId: region.id,
+        emotion: region.emotion,
+        arcPosition: moment.position,
+        start: ss,
+        control: sc,
+        end: se,
+        color: concentratePigment(getPigment('oxblood_crimson').previewRgb, 0.3),
+        widthNorm: 0.044,
+        bristles: 16,
+        opacity: 0.42,
+        startT: region.startT + 0.24,
+        endT: Math.min(0.86, region.endT),
+        seed: texRng.int(1, 1_000_000),
+      });
+      return;
+    }
+
+    // 5. Monumental Coexisting-Tension:
+    // - Graduation + Missing Father (high significance): radiant upper gold sky over lower indigo abyss
+    // - Simultaneous Joy & Heartbreak (e.g. sister leaving for dream job): vibrant interpenetrating identities
+    //   crossing a luminous shared diagonal seam while keeping their own vivid pigment purity!
+    if (
+      relationship === 'coexisting-tension' &&
+      regions.length >= 2 &&
+      compositionId !== 'fracture' &&
+      compositionId !== 'collision'
+    ) {
+      const hasHighSignificance =
+        moments.some((m) => m.motif === 'achievement-light' || m.state === 'pride') &&
+        moments.some(
+          (m) => m.state === 'grief' || m.motif === 'missing-someone' || m.emotion === 'melancholy'
+        );
+      const isWarmBright =
+        region.emotion === 'joy' ||
+        region.emotion === 'excitement' ||
+        region.emotion === 'hope' ||
+        region.emotion === 'gratitude' ||
+        region.state === 'pride' ||
+        region.state === 'anticipation' ||
+        region.state === 'tenderness' ||
+        cy < 0.42;
+
+      if (hasHighSignificance) {
+        if (isWarmBright) {
+          // Luminous Frankenthaler/Turner golden veil entering softly from upper-center & spilling off top-right!
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: 0.04, y: 0.34 },
+            { x: 0.56, y: 0.14 },
+            { x: 1.18, y: 0.2 },
+            0.26,
+            0.36,
+            0.38,
+            0.92,
+            -1,
+            0.36,
+            0.34,
+            0.18,
+            0.38,
+            0
+          );
+          pushBloom(region, 'focal', 'nickel_azo_gold', cx, cy, 0.28, 0.16, -0.14, 0.58, 0.88, 0.34, 0.3, 0.14, Math.PI * 0.5, 0.68);
+          pushBloom(region, 'atmosphere', 'starlight_gold', cx + 0.16, cy - 0.04, 0.32, 0.2, -0.1, 0.3, 0.94, 0.16, 0.22, 0.24, Math.PI * 0.5, 0.5);
+          wetStrokes.push(
+            makeSmoothCurveStroke(
+              wetId++,
+              region.id,
+              region.emotion,
+              moment.position,
+              cx + 0.02,
+              cy + 0.03,
+              -0.2,
+              0.42,
+              -0.14,
+              0.04,
+              concentratePigment(washRgb, 0.16),
+              washRgb,
+              0.024,
+              0.34,
+              0.88,
+              region.startT + 0.28,
+              Math.min(0.88, region.endT),
+              texRng,
+              true
+            )
+          );
+        } else {
+          // Monumental brooding Zao Wou-Ki dark mineral abyss sweeping off left & bottom-right edges + drips!
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: -0.16, y: 0.72 },
+            { x: 0.44, y: 0.64 },
+            { x: 1.16, y: 0.88 },
+            0.38,
+            0.32,
+            0.46,
+            0.86,
+            1,
+            0.62,
+            0.8,
+            0.18,
+            0.46,
+            0
+          );
+          pushBloom(region, 'focal', altPigment, cx - 0.06, cy, 0.28, 0.18, 0.1, 0.6, 0.8, 0.64, 0.82, 0.14, -Math.PI * 0.52, 0.78);
+          pushBloom(region, 'pool', deepPigment, cx - 0.14, cy + 0.06, 0.16, 0.12, -0.12, 0.82, 0.74, 0.72, 0.86, 0.24, -Math.PI * 0.45, 0.7);
+          pushDrip(region, cx - 0.16, cy + 0.04, 0.18, 0.006, deepRgb, 0.36, 0);
+          pushDrip(region, cx + 0.02, cy + 0.06, 0.15, 0.005, inkRgb, 0.3, 0.3);
+          for (let k = 0; k < 4; k++) {
+            const sx = clamp(cx - 0.22 + k * 0.13 + compRng.range(-0.02, 0.02), 0.1, 0.88);
+            const sy = compRng.range(0.46, 0.58);
+            const pts = fitCurveWithinMargin(
+              Array.from({ length: 10 }, (_, s) => {
+                const u = s / 9;
+                return { x: sx + Math.sin(u * Math.PI * 1.8 + k) * 0.01, y: sy + 0.28 * u };
+              }),
+              0.05
+            );
+            tendrils.push({
+              id: tendrilId++,
+              regionId: region.id,
+              emotion: region.emotion,
+              arcPosition: moment.position,
+              direction: 'weeping',
+              spine: pts,
+              crownIndex: 0,
+              inkColor: inkRgb,
+              haloColor: haloRgb,
+              stemWidthNorm: 0.0022,
+              haloRadiusNorm: 0.03,
+              haloOpacity: 0.36,
+              hasWisps: true,
+              startT: clamp(region.startT + 0.34 + k * 0.04, 0.36, 0.76),
+              endT: Math.min(0.94, region.endT),
+              seed: texRng.int(1, 1_000_000),
+            });
+          }
+        }
+      } else if (isWarmBright) {
+        // Vibrant golden/luminous sweep entering from upper-right & interpenetrating across the shared center seam!
+        const isGoldenPrimary =
+          region.pigmentId === 'quinacridone_gold' ||
+          region.pigmentId === 'nickel_azo_gold' ||
+          region.pigmentId === 'yellow_ochre';
+        const warmFocalPigment: PigmentId = isGoldenPrimary
+          ? region.pigmentId === 'nickel_azo_gold'
+            ? 'quinacridone_gold'
+            : 'nickel_azo_gold'
+          : altPigment;
+        const warmAccentPigment: PigmentId = isGoldenPrimary ? 'starlight_gold' : accentPigment;
+        pushFlatWash(
+          region,
+          region.pigmentId,
+          { x: 1.14, y: 0.18 },
+          { x: cx, y: cy },
+          { x: 0.36, y: 0.54 },
+          0.38,
+          0.22,
+          0.54,
+          0.88,
+          -1,
+          0.42,
+          0.38,
+          0.16,
+          0.44,
+          0
+        );
+        pushBloom(
+          region,
+          'focal',
+          warmFocalPigment,
+          cx + 0.04,
+          cy - 0.02,
+          0.24,
+          0.17,
+          -0.36,
+          0.6,
+          0.86,
+          0.4,
+          0.36,
+          0.14,
+          -0.4,
+          0.66
+        );
+        pushBloom(
+          region,
+          'accent',
+          warmAccentPigment,
+          clamp(cx + 0.14, 0.58, 0.92),
+          clamp(cy - 0.1, 0.14, 0.42),
+          0.16,
+          0.12,
+          -0.22,
+          0.46,
+          0.9,
+          0.28,
+          0.32,
+          0.24,
+          -0.2,
+          0.56
+        );
+        wetStrokes.push(
+          makeSmoothCurveStroke(
+            wetId++,
+            region.id,
+            region.emotion,
+            moment.position,
+            cx - 0.04,
+            cy + 0.04,
+            -0.54,
+            0.42,
+            -0.16,
+            0.05,
+            concentratePigment(washRgb, 0.2),
+            washRgb,
+            0.026,
+            0.42,
+            0.86,
+            region.startT + 0.26,
+            Math.min(0.88, region.endT),
+            texRng,
+            true
+          )
+        );
+      } else {
+        // Deep heartbreak/heavy identity entering from lower-left & interpenetrating across the shared center seam!
+        pushFlatWash(
+          region,
+          region.pigmentId,
+          { x: -0.14, y: 0.84 },
+          { x: cx, y: cy },
+          { x: 0.64, y: 0.46 },
+          0.38,
+          0.22,
+          0.56,
+          0.84,
+          1,
+          0.64,
+          0.82,
+          0.18,
+          0.48,
+          0.04
+        );
+        pushBloom(
+          region,
+          'focal',
+          altPigment,
+          cx - 0.04,
+          cy + 0.02,
+          0.24,
+          0.17,
+          0.22,
+          0.62,
+          0.8,
+          0.62,
+          0.84,
+          0.16,
+          -0.6,
+          0.74
+        );
+        pushBloom(
+          region,
+          'pool',
+          deepPigment,
+          cx - 0.1,
+          cy + 0.08,
+          0.15,
+          0.11,
+          -0.12,
+          0.8,
+          0.74,
+          0.72,
+          0.88,
+          0.24,
+          -0.45,
+          0.7
+        );
+        pushDrip(region, cx - 0.08, cy + 0.08, 0.18, 0.0055, deepRgb, 0.36, 0.15);
       }
       return;
     }
@@ -4664,11 +5667,100 @@ export function directComposition(
     }
   });
 
+  // =========================================================================
+  // EVOLVING REFLECTION OVER-GLAZE LAYER (v6 #102)
+  // Glazes a luminous translucent Kubelka-Munk layer OVER the intact base painting
+  // using isolated RNG so adding a reflection never reshuffles earlier regions!
+  // =========================================================================
+  const reflTexRng = createRng((textureSeed ^ 0x73c1a9) >>> 0);
+  reflectionRegions.forEach((region, rIdx) => {
+    const moment = reflectionMoments[rIdx];
+    const { cx, cy } = region.bounds;
+    const pigment = getPigment(region.pigmentId);
+    const washRgb = pigment.previewRgb;
+    const inkRgb = concentratePigment(washRgb, 0.26);
+
+    flatWashes.push({
+      id: washId++,
+      regionId: region.id,
+      emotion: region.emotion,
+      pigmentId: region.pigmentId,
+      p0: { x: clamp(cx - 0.28, -0.06, 0.72), y: clamp(cy + 0.12, 0.14, 0.94) },
+      p1: { x: cx, y: clamp(cy - 0.06, 0.12, 0.88) },
+      p2: { x: clamp(cx + 0.3, 0.28, 1.06), y: clamp(cy - 0.04, 0.1, 0.9) },
+      widthStart: 0.18,
+      widthEnd: 0.26,
+      opacity: 0.3,
+      wetness: 0.96,
+      crispSide: 0,
+      capillary: 0.22,
+      granulation: clamp(pigment.granulation, 0.24, 0.78),
+      scumble: 0.12,
+      bristleTexture: 0.3,
+      startT: 0.66,
+      endT: 0.92,
+      seed: reflTexRng.int(1, 1_000_000),
+    });
+
+    blooms.push({
+      id: bloomId++,
+      regionId: region.id,
+      role: 'atmosphere',
+      emotion: region.emotion,
+      pigmentId: region.pigmentId,
+      arcPosition: moment.position,
+      cx,
+      cy,
+      radiusX: 0.2,
+      radiusY: 0.16,
+      rotation: reflRng.range(-0.4, 0.4),
+      color: washRgb,
+      coreColor: concentratePigment(washRgb, 0.18),
+      opacity: 0.36,
+      wetness: 0.95,
+      capillary: 0.24,
+      granulation: clamp(pigment.granulation, 0.24, 0.76),
+      crispEdgeAngle: reflRng.range(-Math.PI, Math.PI),
+      edgeAsymmetry: 0.48,
+      startT: 0.72,
+      endT: 0.95,
+      seed: reflTexRng.int(1, 1_000_000),
+      vertices: generateOrganicPolygon(reflTexRng, 10, 4, 0.26),
+    });
+
+    wetStrokes.push(
+      makeSmoothCurveStroke(
+        wetId++,
+        region.id,
+        region.emotion,
+        moment.position,
+        cx,
+        cy,
+        reflRng.range(-0.48, 0.28),
+        0.34,
+        0.14,
+        0.04,
+        inkRgb,
+        washRgb,
+        0.015,
+        0.34,
+        0.9,
+        0.78,
+        0.96,
+        reflTexRng,
+        true
+      )
+    );
+  });
+
   // Finalize unique, truthful visualRationale for every region using actual rendered marks
+  const combinedRegions: PaintedRegion[] = [...baseRegions, ...reflectionRegions];
+  const combinedMoments: ExperienceMoment[] = [...moments, ...reflectionMoments];
+  const combinedTerritories: Territory[] = [...baseTerritories, ...reflectionTerritories];
   const usedRationaleKeys = new Set<string>();
-  const finalRegions: PaintedRegion[] = regions.map((region, idx) => {
-    const moment = moments[idx];
-    const territory = territories[idx];
+  const finalRegions: PaintedRegion[] = combinedRegions.map((region, idx) => {
+    const moment = combinedMoments[idx];
+    const territory = combinedTerritories[idx];
     const marks: RegionMarkSummary = {
       hasFlatWash: flatWashes.some((w) => w.regionId === region.id),
       hasDryBrush: dryBrushes.some((d) => d.regionId === region.id),
@@ -4688,8 +5780,14 @@ export function directComposition(
         territory,
         marks,
         usedRationaleKeys,
-        isLowConfAmbivalence,
-        isShortDistress
+        {
+          isLowConfAmbivalence,
+          isShortDistress,
+          isGriefAbsence,
+          isCulmination,
+          isInterrupted,
+          isSuppressedAnger: region.state === 'anger' && isSuppressedAngerEntry,
+        }
       ),
     };
   });

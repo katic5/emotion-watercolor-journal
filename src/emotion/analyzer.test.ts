@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { analyzeJournal, EMOTION_LABELS, splitSentences } from './analyzer';
+import { analyzeJournal, appendReflectionLayer, EMOTION_LABELS, splitSentences } from './analyzer';
 import { truncateQuoteCleanly } from './experience';
+import { analyzeJournalWithGemini, buildGeminiPrompt, GEMINI_MODEL, hydrateGeminiAnalysis } from './llm';
 import { EXAMPLE_DAYS } from './examples';
 import {
   EMOTION_VAD,
@@ -1198,6 +1199,284 @@ describe('v5.1 / v5.2 multi-sentence arc, short distress, for-good, bleak fallba
     const elapsed = performance.now() - t0;
     expect(elapsed).toBeLessThan(500);
     assertValidAnalysis(r30k, long30k);
+  });
+});
+
+describe('v6 real-world 10-entry interpretation suite, evidence integrity, reflection layer, and opt-in Gemini hydration (#97, #101)', () => {
+  it('passes all 10 real-world user testing table entries 100% locally with zero API key', () => {
+    // 1. Anxious morning -> calm/relieved evening (HARD INVARIANT: zero anxious quote on gladness!)
+    const e1Text = 'I woke up anxious and afraid. By evening I felt calm and relieved.';
+    const e1 = analyzeJournal(e1Text);
+    assertValidAnalysis(e1, e1Text);
+    expect(e1.relationship).toBe('chronological-shift');
+    expect(e1.arc[0].emotion).toBe('anxiety');
+    expect(e1.arc[e1.arc.length - 1].emotion).toBe('calm');
+    for (const m of e1.moments) {
+      if (['joy', 'calm', 'gratitude', 'hope'].includes(m.emotion)) {
+        expect(m.quote.toLowerCase()).not.toContain('anxious and afraid');
+      }
+    }
+
+    // 2. Reversed: calm/relieved morning -> anxious/afraid evening
+    const e2Text = 'I woke up calm and relieved. By evening I felt anxious and afraid.';
+    const e2 = analyzeJournal(e2Text);
+    assertValidAnalysis(e2, e2Text);
+    expect(e2.relationship).toBe('chronological-shift');
+    expect(e2.primary).toBe('anxiety');
+    expect(e2.primaryState).toBe('tension');
+    expect(e2.arc[0].emotion).toBe('calm');
+    expect(e2.arc[e2.arc.length - 1].emotion).toBe('anxiety');
+
+    // 3. Negated sadness & loneliness + chosen solitude
+    const e3Text = 'I am not sad. I am not lonely. I feel perfectly content spending the evening alone.';
+    const e3 = analyzeJournal(e3Text);
+    assertValidAnalysis(e3, e3Text);
+    expect(e3.primary).toBe('calm');
+    expect(e3.primaryState).toBe('contentment');
+    expect(e3.valence).toBeGreaterThan(0.35);
+    expect(e3.emotions.some((e) => e.id === 'melancholy')).toBe(false);
+    expect(e3.states).not.toContain('loneliness');
+
+    // 4. Ordinary errands -> needsClarification true with specific prompt
+    const e4Text = 'Bought milk. Did laundry. Took the bus home.';
+    const e4 = analyzeJournal(e4Text);
+    assertValidAnalysis(e4, e4Text);
+    expect(e4.needsClarification).toBe(true);
+    expect(e4.clarificationPrompt?.trim().endsWith('?')).toBe(true);
+    expect(e4.primaryState).toBe('ambivalence');
+    expect(e4.confidence!).toBeLessThanOrEqual(0.34);
+
+    // 5. Implicit bereavement & ritual absence (two cups / Dad died / put one back)
+    const e5Text = 'I set out two cups for tea again. It has been six months since Dad died. I put one back in the cupboard.';
+    const e5 = analyzeJournal(e5Text);
+    assertValidAnalysis(e5, e5Text);
+    expect(e5.primary).toBe('melancholy');
+    expect(e5.primaryState).toBe('grief');
+    expect(e5.motifs).toContain('missing-someone');
+    expect(e5.needsClarification).toBe(false);
+    expect(e5.emotionalCenter).toBe('I put one back in the cupboard');
+    expect(e5.valence).toBeLessThan(-0.35);
+    expect(e5.moments.every((m) => m.source === 'inferred')).toBe(true);
+
+    // 6. Simultaneous thrilled + heartbroken (NEVER sequential "Turning Toward", ZERO invented laughter!)
+    const e6Text = 'I am thrilled my sister got the job abroad. I am heartbroken that she is leaving. Both feelings are here at once.';
+    const e6 = analyzeJournal(e6Text);
+    assertValidAnalysis(e6, e6Text);
+    expect(e6.relationship).toBe('coexisting-tension');
+    expect(e6.title.toLowerCase()).not.toContain('turning toward');
+    const allE6Copy = [e6.title, e6.reflection, ...e6.moments.flatMap((m) => [m.headline, m.explanation])].join(' ').toLowerCase();
+    expect(allE6Copy).not.toContain('shared laughter');
+    expect(allE6Copy).not.toContain('could not wait to share');
+    expect(e6.moments.some((m) => m.state === 'grief')).toBe(true);
+    expect(e6.moments.some((m) => m.emotion === 'excitement')).toBe(true);
+
+    // 7. Sarcasm ("Fantastic. ... Best day ever.") -> ZERO literal joy/excitement/nostalgia
+    const e7Text = 'Fantastic. Missed my train, spilled coffee on my shirt and got rejected again. Best day ever.';
+    const e7 = analyzeJournal(e7Text);
+    assertValidAnalysis(e7, e7Text);
+    expect(e7.sarcasmDetected).toBe(true);
+    expect(e7.primaryState).toBe('exasperation');
+    expect(e7.emotions.some((e) => e.id === 'joy' || e.id === 'excitement' || e.id === 'nostalgia')).toBe(false);
+    expect(e7.valence).toBeLessThan(-0.4);
+    expect(e7.reflectiveQuestion!.toLowerCase()).not.toContain('your train');
+
+    // 8. Hinglish / Romanized Hindi tension -> familial relief
+    const e8Text = 'Aaj bahut tension thi. Phir Maa ke saath chai pi aur dil halka ho gaya.';
+    const e8 = analyzeJournal(e8Text);
+    assertValidAnalysis(e8, e8Text);
+    expect(e8.relationship).toBe('chronological-shift');
+    expect(e8.arc[0].emotion).toBe('anxiety');
+    expect(e8.arc[e8.arc.length - 1].emotion).toBe('calm');
+    expect(e8.states).toContain('relief');
+    expect(e8.states).toContain('tenderness');
+    expect(e8.motifs).toContain('family-warmth');
+
+    // 9. Implicit quiet accomplishment + feeling seen (piano + Mum listening + She clapped)
+    const e9Text = 'I finally played the whole piece on the piano without stopping. Mum was listening from the kitchen. She clapped.';
+    const e9 = analyzeJournal(e9Text);
+    assertValidAnalysis(e9, e9Text);
+    expect(e9.relationship).toBe('culmination');
+    expect(e9.primaryState).toBe('pride');
+    expect(e9.states).toContain('tenderness');
+    expect(e9.suggestedComposition).toBe('ascent');
+    expect(e9.emotionalCenter).toBe('She clapped');
+    expect(e9.needsClarification).toBe(false);
+    expect(e9.valence).toBeGreaterThan(0.45);
+    expect(e9.moments.every((m) => m.source === 'inferred')).toBe(true);
+
+    // 10. Brief direct anger
+    const e10Text = 'I am furious.';
+    const e10 = analyzeJournal(e10Text);
+    assertValidAnalysis(e10, e10Text);
+    expect(e10.primary).toBe('frustration');
+    expect(e10.primaryState).toBe('anger');
+    expect(e10.suggestedComposition).toBe('collision');
+    expect(e10.valence).toBeLessThan(-0.4);
+    expect(e10.title.toLowerCase()).not.toContain('friction');
+    expect(e10.reflectiveQuestion!.toLowerCase()).toContain('anger');
+    expect(e10.reflectiveQuestion!.toLowerCase()).not.toContain('exasperation');
+  });
+
+  it('honors ArtistCorrection.emphasizedFeeling ("She clapped." -> Loved/Proud) and clarificationNote on errands', () => {
+    const pianoText = 'I finally played the whole piece on the piano without stopping. Mum was listening from the kitchen. She clapped.';
+    const loved = analyzeJournal(pianoText, { emphasizedQuote: 'She clapped.', emphasizedFeeling: 'tenderness' });
+    assertValidAnalysis(loved, pianoText);
+    expect(loved.primary).toBe('gratitude');
+    expect(loved.primaryState).toBe('tenderness');
+    expect(loved.suggestedComposition).toBe('embrace');
+    expect(loved.emotionalCenter).toBe('She clapped');
+    expect(loved.moments[0].role).toBe('dominant');
+    expect(loved.moments[0].weight).toBeGreaterThanOrEqual(0.6);
+
+    const errands = 'Bought milk. Did laundry. Took the bus home.';
+    const clarified = analyzeJournal(errands, {
+      clarificationNote: 'Honestly I felt quietly proud of getting through everything today.',
+    });
+    assertValidAnalysis(clarified, errands);
+    expect(clarified.needsClarification).toBe(false);
+    expect(clarified.primaryState).toBe('pride');
+    expect(clarified.valence).toBeGreaterThan(0.3);
+  });
+
+  it('appendReflectionLayer (#101) preserves original seed and moments while appending an isReflectionLayer glaze', () => {
+    const baseText = 'I set out two cups for tea again. It has been six months since Dad died. I put one back in the cupboard.';
+    const base = analyzeJournal(baseText);
+    const answer = 'Even though I miss him deeply, I am grateful we had so many warm mornings together.';
+    const layered = appendReflectionLayer(base, answer);
+
+    expect(layered.seed).toBe(base.seed);
+    expect(layered.moments.length).toBe(base.moments.length + 1);
+    expect(layered.moments.length).toBeLessThanOrEqual(4);
+    const weightSum = layered.moments.reduce((s, m) => s + m.weight, 0);
+    expect(weightSum).toBeCloseTo(1, 3);
+
+    const added = layered.moments[layered.moments.length - 1];
+    expect(added.id).toBe('moment-reflection');
+    expect(added.role).toBe('accent');
+    expect(added.isReflectionLayer).toBe(true);
+    expect(added.quote).toContain('grateful');
+    expect(added.headline).not.toMatch(/[\u2014\u2013]/);
+    expect(added.explanation).not.toMatch(/[\u2014\u2013]/);
+
+    // Updating the reflection answer replaces the prior reflection layer rather than stacking duplicates
+    const revised = appendReflectionLayer(layered, 'Now I feel a little calmer after writing it out.');
+    expect(revised.moments.filter((m) => m.isReflectionLayer)).toHaveLength(1);
+    expect(revised.seed).toBe(base.seed);
+  });
+
+  it('hydrates and validates opt-in Gemini JSON payloads cleanly without making live network calls', async () => {
+    const text = 'I finally played the whole piece on the piano without stopping. Mum was listening from the kitchen. She clapped.';
+    const local = analyzeJournal(text);
+
+    expect(GEMINI_MODEL).toBe('gemini-2.5-flash');
+    expect(buildGeminiPrompt(text)).toContain('She clapped.');
+
+    const hydrated = hydrateGeminiAnalysis(
+      {
+        primary: 'joy',
+        primaryState: 'pride',
+        states: ['pride', 'tenderness', 'not-a-real-state'],
+        relationship: 'culmination',
+        suggestedComposition: 'ascent',
+        motifs: ['achievement-light', 'family-warmth'],
+        valence: 1.5, // out of range -> clamped to 1
+        arousal: 0.52,
+        complexity: 0.48,
+        confidence: 0.91,
+        sarcasmDetected: false,
+        emotionalCenter: 'She clapped',
+        title: 'Warm Gold — After the Last Note', // em-dash -> stripped!
+        reflection: 'This reads like quiet pride — crowned by warmth.',
+        reflectiveQuestion: 'What felt most vivid when you heard her clap?',
+        dimensions: { energy: 0.6, intensity: 0.78, control: 0.8, connection: 0.84, clarity: 0.82, conflict: 0.1, pace: 0.42, resolution: 0.9, significance: 0.85 },
+        moments: [
+          {
+            emotion: 'joy',
+            state: 'pride',
+            position: 0.1,
+            weight: 0.55,
+            intensity: 0.8,
+            headline: 'Finishing without stopping',
+            explanation: 'This reads like earned pride in seeing the whole piece through.',
+            quote: 'I finally played the whole piece on the piano without stopping',
+            source: 'inferred',
+          },
+          {
+            emotion: 'gratitude',
+            state: 'tenderness',
+            position: 0.95,
+            weight: 0.45,
+            intensity: 0.85,
+            headline: 'Warmth of being heard',
+            explanation: 'It sounds like her applause made the milestone feel deeply shared.',
+            quote: 'She clapped',
+            source: 'inferred',
+          },
+        ],
+      },
+      text,
+      local
+    );
+
+    assertValidAnalysis(hydrated, text);
+    expect(hydrated.interpretationSource).toBe('gemini');
+    expect(hydrated.seed).toBe(local.seed);
+    expect(hydrated.valence).toBeLessThanOrEqual(1);
+    expect(hydrated.title).not.toMatch(/[\u2014\u2013]/);
+    expect(hydrated.reflection).not.toMatch(/[\u2014\u2013]/);
+    expect(hydrated.states).not.toContain('not-a-real-state' as never);
+
+    // Mocked fetch flow + auth error handling
+    const mockFetch = async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      primary: 'gratitude',
+                      primaryState: 'tenderness',
+                      states: ['tenderness', 'pride'],
+                      relationship: 'culmination',
+                      suggestedComposition: 'embrace',
+                      title: 'Held in Warm Applause',
+                      reflection: 'This reads like tender pride after being quietly heard by someone who matters.',
+                      reflectiveQuestion: 'What stayed warmest about hearing her clap?',
+                      moments: [
+                        {
+                          emotion: 'gratitude',
+                          state: 'tenderness',
+                          position: 0.9,
+                          weight: 1,
+                          intensity: 0.84,
+                          headline: 'Quiet applause',
+                          explanation: 'Her applause made the effort feel deeply seen.',
+                          quote: 'She clapped',
+                          source: 'inferred',
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+
+    const viaMock = await analyzeJournalWithGemini(text, 'fake-test-key', undefined, mockFetch as unknown as typeof fetch);
+    assertValidAnalysis(viaMock, text);
+    expect(viaMock.interpretationSource).toBe('gemini');
+    expect(viaMock.primaryState).toBe('tenderness');
+
+    await expect(analyzeJournalWithGemini(text, '')).rejects.toThrow(/API key/i);
+    const failFetch = async () => new Response('Unauthorized', { status: 401 });
+    await expect(
+      analyzeJournalWithGemini(text, 'bad-key', undefined, failFetch as unknown as typeof fetch)
+    ).rejects.toThrow(/HTTP 401/);
   });
 });
 

@@ -56,9 +56,13 @@ export interface ExperienceOutput {
   title: string;
   reflection: string;
   reflectiveQuestion?: string;
+  emotionalCenter?: string;
+  needsClarification?: boolean;
+  clarificationPrompt?: string;
   /** Optional overridden emotion/valence/arousal adjustments when ArtistCorrection is applied. */
   adjustedPrimary?: EmotionId;
   adjustedEmotions?: EmotionScore[];
+  adjustedValence?: number;
   adjustedArousal?: number;
   adjustedComplexity?: number;
 }
@@ -391,6 +395,9 @@ const MOTIF_PATTERNS: Record<LifeMotifId, readonly string[]> = {
     'spend time with family',
     'mother',
     'mom',
+    'mum',
+    'maa',
+    'maa ke saath',
     'dad',
     'sister',
     'brother',
@@ -400,6 +407,11 @@ const MOTIF_PATTERNS: Record<LifeMotifId, readonly string[]> = {
     'porch',
     'close friends',
     'home with',
+    'clapped',
+    'was listening from',
+    'waited up for me',
+    'made me tea',
+    'saved me a plate',
   ],
   'reading-solitude': [
     'reading a book',
@@ -428,7 +440,13 @@ const MOTIF_PATTERNS: Record<LifeMotifId, readonly string[]> = {
     'passed away',
     'died',
     'funeral',
+    'grave',
+    'cemetery',
     'empty chair',
+    'two cups',
+    'put one back',
+    'still reach for',
+    'forgot for a second',
     'missed them',
     'miss them',
     'miss her',
@@ -518,6 +536,12 @@ const MOTIF_PATTERNS: Record<LifeMotifId, readonly string[]> = {
     'fresh start',
     'no longer stressed',
     'no longer anxious',
+    'dil halka',
+    'dil halka ho gaya',
+    'halka ho gaya',
+    'halka laga',
+    'sukoon',
+    'sukoon mila',
     'thaw',
     'feeling like myself again',
     'leaned back',
@@ -557,6 +581,13 @@ const MOTIF_PATTERNS: Record<LifeMotifId, readonly string[]> = {
     'proud of myself',
     'milestone',
     'breakthrough',
+    'finally played',
+    'without stopping',
+    'got through the whole',
+    'finally managed to',
+    'finished the whole',
+    'ran the whole',
+    'from scratch',
   ],
 };
 
@@ -766,6 +797,20 @@ function detectMotifs(clauses: ClauseSummary[], fullLower: string): MotifHit[] {
   return Array.from(bestByMotif.values()).sort((a, b) => b.score - a.score);
 }
 
+/**
+ * Strip explicitly negated emotion phrases ("not sad", "not lonely", "never anxious",
+ * "no longer stressed", "didn't feel angry") before scanning state cues so negated words
+ * NEVER leak into state detection.
+ */
+function stripNegatedEmotionPhrases(paddedLower: string): string {
+  return paddedLower
+    .replace(
+      /\b(?:not|never|no longer|hardly|barely|without|wasn't|isn't|aren't|don't feel|didn't feel|do not feel|did not feel)\s+(?:feeling\s+|at\s+all\s+)?(?:sad|lonely|alone|anxious|afraid|worried|stressed|angry|furious|frustrated|irritated|depressed|miserable|grieving|ashamed|guilty|bored|envious|jealous|overwhelmed|tired|exhausted|disappointed)\b/g,
+      ' '
+    )
+    .replace(/\s+/g, ' ');
+}
+
 function detectStates(
   fullLower: string,
   wordSet: Set<string>,
@@ -777,13 +822,18 @@ function detectStates(
   const scored: Array<{ state: ExperientialState; score: number }> = [];
   const primary = emotions[0]?.id ?? 'calm';
   const emotionSet = new Set(emotions.map((e) => e.id));
+  const unnegatedLower = stripNegatedEmotionPhrases(fullLower);
+  const explicitlyNegatedLonelyOrSad =
+    /\b(?:not|never|no longer|wasn't|isn't|aren't)\s+(?:feeling\s+)?(?:lonely|sad|depressed|miserable)\b/.test(
+      fullLower
+    );
 
   const add = (state: ExperientialState, score: number) => {
     if (score > 0.35) scored.push({ state, score });
   };
 
-  const distressKind = detectAcuteDistressKind(fullLower);
-  const isBleakWaste = hasAnyPhrase(fullLower, BLEAK_WASTE_PHRASES);
+  const distressKind = detectAcuteDistressKind(unnegatedLower);
+  const isBleakWaste = hasAnyPhrase(unnegatedLower, BLEAK_WASTE_PHRASES);
 
   // Acute short distress / cry-for-help ("fix me", "i'm broken", "not okay", "falling apart")
   if (distressKind === 'overwhelm') {
@@ -800,7 +850,7 @@ function detectStates(
     exasperationScore += 2.45;
   }
   if (
-    hasAnyPhrase(fullLower, [
+    hasAnyPhrase(unnegatedLower, [
       'exasperated',
       'exasperation',
       'fed up',
@@ -815,6 +865,8 @@ function detectStates(
       'kept breaking',
       'broken build',
       'stuck in traffic',
+      'missed my train',
+      'spilled coffee',
       'pointless',
       'wasted hours',
       'wasted',
@@ -844,7 +896,7 @@ function detectStates(
 
   // Anger (hot, high-arousal violation, rage, confrontation, betrayal)
   let angerScore = 0;
-  const hotAngerHits = hasAnyPhrase(fullLower, [
+  const hotAngerHits = hasAnyPhrase(unnegatedLower, [
     'furious',
     'furious argument',
     'rage',
@@ -855,6 +907,7 @@ function detectStates(
     'boiling',
     'angry',
     'anger',
+    'gussa',
     'outraged',
     'outrage',
     'yelled',
@@ -871,7 +924,7 @@ function detectStates(
     'infuriated',
     'snapped',
   ]);
-  const moderateAngerHits = hasAnyPhrase(fullLower, [
+  const moderateAngerHits = hasAnyPhrase(unnegatedLower, [
     'hate',
     'hated',
     'resent',
@@ -899,7 +952,7 @@ function detectStates(
   // Shame (exposed, embarrassed, wanting to shrink/disappear)
   let shameScore = 0;
   if (
-    hasAnyPhrase(fullLower, [
+    hasAnyPhrase(unnegatedLower, [
       'ashamed',
       'shame',
       'shameful',
@@ -928,7 +981,7 @@ function detectStates(
   // Guilt (remorse, fault, letting someone down, owing an apology)
   let guiltScore = 0;
   if (
-    hasAnyPhrase(fullLower, [
+    hasAnyPhrase(unnegatedLower, [
       'guilty',
       'guilt',
       'remorse',
@@ -960,7 +1013,7 @@ function detectStates(
   // Disappointment (let down, deflated, rejected, unfulfilled hope)
   let disappointmentScore = 0;
   if (
-    hasAnyPhrase(fullLower, [
+    hasAnyPhrase(unnegatedLower, [
       'disappointed',
       'disappointing',
       'disappointment',
@@ -1010,7 +1063,7 @@ function detectStates(
   // Envy (painful comparison, wanting what someone else received)
   let envyScore = 0;
   if (
-    hasAnyPhrase(fullLower, [
+    hasAnyPhrase(unnegatedLower, [
       'envious',
       'envy',
       'jealous',
@@ -1039,7 +1092,7 @@ function detectStates(
   // Boredom (flat, monotonous, disengaged low-valence hours — never outranks high-friction exasperation on "dragged on" alone)
   let boredomScore = 0;
   if (
-    hasAnyPhrase(fullLower, [
+    hasAnyPhrase(unnegatedLower, [
       'bored',
       'boredom',
       'boring',
@@ -1066,15 +1119,15 @@ function detectStates(
     ])
   ) {
     boredomScore += 2.25;
-  } else if (hasAnyPhrase(fullLower, ['tedious', 'dull', 'checked the clock', 'dragged on', 'dragged by'])) {
+  } else if (hasAnyPhrase(unnegatedLower, ['tedious', 'dull', 'checked the clock', 'dragged on', 'dragged by'])) {
     boredomScore += 1.3;
   }
   add('boredom', boredomScore);
 
-  // Tenderness (gentle affection, caring touch, tucking in)
+  // Tenderness (gentle affection, caring touch, tucking in, quiet witness warmth)
   let tendernessScore = 0;
   if (
-    hasAnyPhrase(fullLower, [
+    hasAnyPhrase(unnegatedLower, [
       'tender',
       'tenderness',
       'affection',
@@ -1103,17 +1156,29 @@ function detectStates(
     ])
   ) {
     tendernessScore += 2.4;
-  } else if (hasAnyPhrase(fullLower, ['holding my newborn'])) {
-    tendernessScore += 1.6;
+  } else if (
+    hasAnyPhrase(unnegatedLower, [
+      'holding my newborn',
+      'she clapped',
+      'he clapped',
+      'they clapped',
+      'was listening from',
+      'maa ke saath',
+      'waited up for me',
+      'made me tea',
+      'saved me a plate',
+    ])
+  ) {
+    tendernessScore += 1.95;
   }
   add('tenderness', tendernessScore);
 
   // Fatigue (physical/mental tiredness — NEVER hallucinated as anger/frustration)
   let fatigueScore = 0;
-  if (hasAnyPhrase(fullLower, ['exhausted', 'tired', 'fatigued', 'drained', 'weary', 'worn out', 'sleepy', 'running on empty', 'late nights', 'out of gas'])) {
+  if (hasAnyPhrase(unnegatedLower, ['exhausted', 'tired', 'fatigued', 'drained', 'weary', 'worn out', 'sleepy', 'running on empty', 'late nights', 'out of gas', 'thak gaya', 'thak gayi'])) {
     fatigueScore += 1.65;
   }
-  if (motifs.includes('work-rhythm') && hasAnyPhrase(fullLower, ['since morning', 'straight through', 'all day', '9:00', '9am', 'hours'])) {
+  if (motifs.includes('work-rhythm') && hasAnyPhrase(unnegatedLower, ['since morning', 'straight through', 'all day', '9:00', '9am', 'hours'])) {
     fatigueScore += 0.6;
   }
   add('fatigue', fatigueScore);
@@ -1125,20 +1190,20 @@ function detectStates(
     !distressKind &&
     !isBleakWaste &&
     boredomScore < 1.5 &&
-    (hasAnyPhrase(fullLower, ['relaxed', 'content', 'at ease', 'peaceful', 'cozy', 'comfortable', 'warmth', 'porch', 'last slice of pie']) ||
-      (primary !== 'melancholy' && !emotionSet.has('melancholy') && hasAnyPhrase(fullLower, ['settled'])))
+    (hasAnyPhrase(unnegatedLower, ['relaxed', 'content', 'perfectly content', 'at ease', 'peaceful', 'cozy', 'comfortable', 'warmth', 'porch', 'last slice of pie']) ||
+      (primary !== 'melancholy' && !emotionSet.has('melancholy') && hasAnyPhrase(unnegatedLower, ['settled'])))
   ) {
-    contentScore += 1.35;
+    contentScore += 1.55;
   }
   if (!sarcasmDetected && !distressKind && !isBleakWaste && boredomScore < 1.5 && (primary === 'calm' || primary === 'gratitude')) {
-    contentScore += 0.5;
+    contentScore += 0.55;
   }
   add('contentment', contentScore);
 
   // Relief
   let reliefScore = 0;
   if (
-    hasAnyPhrase(fullLower, [
+    hasAnyPhrase(unnegatedLower, [
       'relieved',
       'relief',
       'weight lifted',
@@ -1153,16 +1218,23 @@ function detectStates(
       'sigh of relief',
       'came back clear',
       'dodged a bullet',
+      'dil halka',
+      'dil halka ho gaya',
+      'halka ho gaya',
+      'halka laga',
+      'sukoon',
+      'sukoon mila',
     ])
   ) {
     reliefScore += 2.05;
+    if (primary === 'calm') reliefScore += 0.25;
   }
   add('relief', reliefScore);
 
   // Pride
   let prideScore = 0;
   if (
-    hasAnyPhrase(fullLower, [
+    hasAnyPhrase(unnegatedLower, [
       'proud',
       'proud of myself',
       'pride',
@@ -1178,27 +1250,38 @@ function detectStates(
       'published',
       'nailed it',
       'stood tall',
+      'finally played',
+      'without stopping',
+      'got through the whole',
+      'finally managed to',
+      'finished the whole',
+      'ran the whole',
     ])
   ) {
-    prideScore += 2.0;
+    prideScore += 2.15;
   }
   add('pride', prideScore);
 
   // Grief
   let griefScore = 0;
   if (
-    hasAnyPhrase(fullLower, [
+    hasAnyPhrase(unnegatedLower, [
       'grief',
       'grieving',
       'mourn',
+      'mourning',
       'had been alive',
       'were still alive',
       'passed away',
       'died',
       'funeral',
+      'grave',
+      'cemetery',
       'heartbroken',
       'heartbreak',
       'empty chair',
+      'put one back',
+      'two cups',
       'wish he were here',
       'wish she were here',
       'shattered',
@@ -1210,17 +1293,18 @@ function detectStates(
       'sharp break',
     ])
   ) {
-    griefScore += 2.0;
+    griefScore += 2.25;
   }
   if (motifs.includes('missing-someone') && emotionSet.has('melancholy')) {
     griefScore += 0.9;
   }
   add('grief', griefScore);
 
-  // Loneliness
+  // Loneliness (strictly blocked when writer explicitly negated loneliness/sadness!)
   let lonelyScore = 0;
   if (
-    hasAnyPhrase(fullLower, [
+    !explicitlyNegatedLonelyOrSad &&
+    hasAnyPhrase(unnegatedLower, [
       'lonely',
       'loneliness',
       'felt so alone',
@@ -1240,6 +1324,7 @@ function detectStates(
       'isolation',
       'nobody to talk to',
       'no one to talk to',
+      'akela',
     ])
   ) {
     lonelyScore += 1.95;
@@ -1249,8 +1334,8 @@ function detectStates(
   // Intimacy
   let intimacyScore = 0;
   if (
-    !hasAnyPhrase(fullLower, ['argued', 'argument', 'slammed the door', 'furious argument', 'betrayed', 'betrayal']) &&
-    hasAnyPhrase(fullLower, [
+    !hasAnyPhrase(unnegatedLower, ['argued', 'argument', 'slammed the door', 'furious argument', 'betrayed', 'betrayal']) &&
+    hasAnyPhrase(unnegatedLower, [
       'holding my newborn',
       'newborn',
       'daughter',
@@ -1265,6 +1350,9 @@ function detectStates(
       'close friends',
       'crowded table',
       'partner',
+      'maa ke saath',
+      'she clapped',
+      'he clapped',
     ])
   ) {
     intimacyScore += 1.75;
@@ -1281,7 +1369,7 @@ function detectStates(
     !distressKind &&
     !isBleakWaste &&
     boredomScore < 1.5 &&
-    hasAnyPhrase(fullLower, [
+    hasAnyPhrase(unnegatedLower, [
       'stillness',
       'still',
       'quiet room',
@@ -1309,7 +1397,7 @@ function detectStates(
   if (
     !sarcasmDetected &&
     (motifs.includes('work-rhythm') ||
-      hasAnyPhrase(fullLower, ['working', 'concentrated', 'focused', 'prepped', 'prepared', 'rehearsed', 'reading a book', 'studying', 'draft']))
+      hasAnyPhrase(unnegatedLower, ['working', 'concentrated', 'focused', 'prepped', 'prepared', 'rehearsed', 'reading a book', 'studying', 'draft']))
   ) {
     focusScore += 1.15;
   }
@@ -1320,7 +1408,7 @@ function detectStates(
   if (
     !sarcasmDetected &&
     disappointmentScore < 1.5 &&
-    hasAnyPhrase(fullLower, [
+    hasAnyPhrase(unnegatedLower, [
       "can't wait",
       'looking forward',
       'head home',
@@ -1333,9 +1421,10 @@ function detectStates(
       'upcoming',
       'opportunity',
       'next season',
+      'thrilled',
     ])
   ) {
-    anticScore += 1.35;
+    anticScore += 1.45;
   }
   if (!sarcasmDetected && disappointmentScore < 1.5 && (emotionSet.has('excitement') || emotionSet.has('hope'))) anticScore += 0.45;
   add('anticipation', anticScore);
@@ -1343,7 +1432,7 @@ function detectStates(
   // Ambivalence
   let ambivScore = 0;
   if (
-    hasAnyPhrase(fullLower, ['at the same time', 'as well', 'mixed feelings', 'torn between', 'part of me', 'crossroads', 'and yet', 'both']) &&
+    hasAnyPhrase(unnegatedLower, ['at the same time', 'here at once', 'both at once', 'both feelings', 'as well', 'mixed feelings', 'torn between', 'part of me', 'crossroads', 'and yet', 'both']) &&
     (dimensionsPreview.conflict >= 0.35 || (fatigueScore > 0.8 && contentScore > 0.8))
   ) {
     ambivScore += 1.4;
@@ -1354,7 +1443,7 @@ function detectStates(
   // Overwhelm
   let overwhelmScore = 0;
   if (
-    hasAnyPhrase(fullLower, [
+    hasAnyPhrase(unnegatedLower, [
       'overwhelmed',
       'overwhelming',
       'too much on my plate',
@@ -1371,35 +1460,42 @@ function detectStates(
   }
   add('overwhelm', overwhelmScore);
 
-  // Tension (braced anxiety/unease — lower priority than explicit anger/exasperation)
+  // Tension (braced anxiety/unease — boosted when anxiety is the closing primary emotion!)
   let tensionScore = 0;
   if (
-    hasAnyPhrase(fullLower, [
+    hasAnyPhrase(unnegatedLower, [
       'knots',
       'tight chest',
       'chest was tight',
       'clenched',
       'nervous',
       'anxious',
+      'afraid',
       'dread',
       'on edge',
       'tense',
+      'tension',
       'uneasy',
       'palms sweating',
       'hands were shaking',
+      'dar laga',
+      'pareshan',
     ])
   ) {
     tensionScore += 1.65;
   }
-  if (wordSet.has('anxious') || wordSet.has('nervous') || wordSet.has('worried')) {
+  if (wordSet.has('anxious') || wordSet.has('nervous') || wordSet.has('worried') || wordSet.has('afraid')) {
     tensionScore += 0.4;
+  }
+  if (primary === 'anxiety' && tensionScore > 0) {
+    tensionScore += 0.55;
   }
   add('tension', tensionScore);
 
   // Awe
   let aweScore = 0;
   if (
-    hasAnyPhrase(fullLower, [
+    hasAnyPhrase(unnegatedLower, [
       'awe',
       'breathtaking',
       'wonder',
@@ -1632,7 +1728,6 @@ function classifyRelationship(
     'later',
     'afterward',
     'eventually',
-    'finally',
     'head home now',
     'heading home',
     'until evening',
@@ -1641,10 +1736,18 @@ function classifyRelationship(
     'calm evening',
     'at first',
     'after three weeks',
+    'phir',
   ]);
 
   const hasSimultaneityCue = hasAnyPhrase(fullLower, [
     'at the same time',
+    'both feelings are here at once',
+    'both feelings',
+    'here at once',
+    'both at once',
+    'all at once',
+    'at once',
+    'held together',
     'side by side',
     'while also',
     'had been alive',
@@ -1656,6 +1759,56 @@ function classifyRelationship(
     'bittersweet',
   ]);
 
+  const hasPos = emotions.some((e) => EMOTION_PROFILES[e.id].valence >= 0.45 && e.weight >= 0.16);
+  const hasNeg = emotions.some((e) => EMOTION_PROFILES[e.id].valence <= -0.45 && e.weight >= 0.16);
+
+  // Explicit simultaneity ("Both feelings are here at once", "at the same time", graduation + missing father)
+  // ALWAYS stays `coexisting-tension` — NEVER converted into sequential `chronological-shift`!
+  if (hasSimultaneityCue && ((hasPos && hasNeg) || (states.includes('fatigue') && states.includes('contentment')))) {
+    return 'coexisting-tension';
+  }
+  const hasOpposingHighPainPair =
+    hasPos &&
+    hasNeg &&
+    !hasTemporalProgression &&
+    hasAnyPhrase(fullLower, ['heartbroken', 'heartbreak', 'devastated', 'grief', 'had been alive']) &&
+    hasAnyPhrase(fullLower, ['thrilled', 'happy for', 'proud', 'graduated', 'excited', 'joy']);
+  if (hasOpposingHighPainPair) {
+    return 'coexisting-tension';
+  }
+
+  // Culmination: quiet accomplishment crowned by being seen/celebrated (e.g. piano + "She clapped")
+  const hasWitnessWarmth = hasAnyPhrase(fullLower, [
+    'she clapped',
+    'he clapped',
+    'they clapped',
+    'clapped',
+    'applauded',
+    'was listening from',
+    'listening from the',
+    'beamed',
+    'smiled across',
+    'waited up for me',
+  ]);
+  if (
+    motifs.includes('achievement-light') &&
+    hasWitnessWarmth &&
+    !hasNeg &&
+    !states.includes('grief')
+  ) {
+    return 'culmination';
+  }
+
+  // Interrupted: bright/warm start abruptly cut into by sudden bad news or rupture
+  if (
+    arc.length >= 2 &&
+    arc[0].valence >= 0.3 &&
+    arc[arc.length - 1].valence <= -0.35 &&
+    hasAnyPhrase(fullLower, ['bad news', 'interrupted', 'cut short', 'call came', 'suddenly', 'ruined', 'shattered', 'turned sour', 'fell apart'])
+  ) {
+    return 'interrupted';
+  }
+
   // Multi-stage effort -> rest -> home journey ("Evening After Effort") is a chronological passage
   if (
     motifs.includes('work-rhythm') &&
@@ -1663,14 +1816,6 @@ function classifyRelationship(
     (motifs.includes('family-warmth') || motifs.includes('reading-solitude') || motifs.includes('recovery-return') || states.includes('relief'))
   ) {
     return 'chronological-shift';
-  }
-
-  // Simultaneous opposite-valence or fatigue+relaxed tension
-  const hasPos = emotions.some((e) => EMOTION_PROFILES[e.id].valence >= 0.45 && e.weight >= 0.16);
-  const hasNeg = emotions.some((e) => EMOTION_PROFILES[e.id].valence <= -0.45 && e.weight >= 0.16);
-
-  if (hasSimultaneityCue && ((hasPos && hasNeg) || (states.includes('fatigue') && states.includes('contentment')))) {
-    return 'coexisting-tension';
   }
 
   // Chronological shift between distinct opening & closing arc emotions
@@ -1721,7 +1866,15 @@ function chooseComposition(
     return distressKind === 'overwhelm' || primary === 'anxiety' ? 'labyrinth' : 'descent';
   }
 
-  // 1. Clean rupture / fracture (betrayal, heartbreak, shattered trust, abrupt interruption)
+  // 0. Culmination (quiet accomplishment crowned by being seen) & Interrupted (warm start cut by bad news)
+  if (relationship === 'culmination') {
+    return 'ascent';
+  }
+  if (relationship === 'interrupted') {
+    return 'fracture';
+  }
+
+  // 1. Clean rupture / fracture (betrayal, shattered trust, abrupt interruption — not simultaneous joy+heartbreak)
   const hasFractureCue = hasAnyPhrase(fullLower, [
     'shattered',
     'betrayed',
@@ -1737,11 +1890,9 @@ function chooseComposition(
     'stopped speaking',
     'clean rift',
     'cut short',
-    'heartbroken',
-    'heartbreak',
     'rupture',
     'fracture',
-  ]);
+  ]) || (relationship !== 'coexisting-tension' && hasAnyPhrase(fullLower, ['heartbroken', 'heartbreak']));
   if (hasFractureCue || (motifs.includes('interrupted-effort') && dimensions.conflict >= 0.55 && dimensions.resolution < 0.35 && primary !== 'frustration')) {
     return 'fracture';
   }
@@ -1871,7 +2022,12 @@ function defaultStateForEmotion(
   if (motif === 'achievement-light') return 'pride';
   if (motif === 'missing-someone') return 'grief';
   if (motif === 'work-rhythm') return 'focus';
-  if (motif === 'family-warmth' || motif === 'love-intertwine') {
+  if (
+    (motif === 'family-warmth' || motif === 'love-intertwine') &&
+    emotion !== 'melancholy' &&
+    emotion !== 'frustration' &&
+    emotion !== 'anxiety'
+  ) {
     return states.includes('tenderness') ? 'tenderness' : 'intimacy';
   }
   if (motif === 'reading-solitude') return 'stillness';
@@ -2127,13 +2283,26 @@ function describeClauseFacet(
         },
       ]);
     }
-    if (hasAnyPhrase(norm, ['another perfect day', 'exactly as planned', 'just what i needed', 'how lovely', 'wonderful', 'fantastic', 'thrilled'])) {
+    if (
+      hasAnyPhrase(norm, [
+        'another perfect day',
+        'exactly as planned',
+        'just what i needed',
+        'how lovely',
+        'wonderful',
+        'fantastic',
+        'thrilled',
+        'best day ever',
+        'living the dream',
+        'love that for me',
+      ])
+    ) {
       return pickUnique([
         {
           state: 'exasperation',
           motif: 'interrupted-effort',
           headline: 'Dry sarcastic weariness',
-          explanation: 'Calling it a perfect day in that deadpan tone signals how thoroughly things ran off script.',
+          explanation: 'That flat, ironic praise signals how completely the day ran off the rails.',
           eventSummary: 'a day going sideways off script',
           salience: 1.65,
         },
@@ -2141,8 +2310,20 @@ function describeClauseFacet(
           state: 'exasperation',
           motif: 'interrupted-effort',
           headline: 'Wry exasperation at friction',
-          explanation: 'Beneath the ironic phrasing sits real fatigue with unnecessary friction piling up.',
+          explanation: 'Beneath the ironic phrasing sits real fatigue with setbacks piling up.',
           salience: 1.45,
+        },
+      ]);
+    }
+    if (hasAnyPhrase(norm, ['missed my train', 'missed the train', 'missed my bus', 'spilled coffee', 'got rejected', 'rejected again'])) {
+      return pickUnique([
+        {
+          state: hasAnyPhrase(norm, ['rejected', 'got rejected']) ? 'disappointment' : 'exasperation',
+          motif: 'interrupted-effort',
+          headline: 'Setbacks stacking all at once',
+          explanation: 'One frustrating blow kept landing right after the next, draining whatever patience was left.',
+          eventSummary: 'setbacks piling up back to back',
+          salience: 1.7,
         },
       ]);
     }
@@ -2645,7 +2826,55 @@ function describeClauseFacet(
     ]);
   }
 
-  // 13c. Positive / pivot / multi-sentence arc beats (relief, friend reconnection, walk pause, gratitude, rushed start, work pushback)
+  // 13c. Positive / pivot / multi-sentence arc beats (relief, friend reconnection, walk pause, gratitude, rushed start, work pushback, Hinglish, bereavement ritual)
+  if (hasAnyPhrase(norm, ['put one back in the cupboard', 'put one back'])) {
+    return pickUnique([
+      {
+        state: 'grief',
+        motif: 'missing-someone',
+        headline: 'Putting the second cup away',
+        explanation: 'This reads like the quiet center of grief, where a small everyday motion brings the absence back into sharp focus.',
+        eventSummary: 'putting the second cup back in the cupboard',
+        salience: 1.85,
+      },
+    ]);
+  }
+  if (hasAnyPhrase(norm, ['set out two cups', 'two cups for tea', 'two cups'])) {
+    return pickUnique([
+      {
+        state: 'grief',
+        motif: 'missing-someone',
+        headline: 'Muscle memory of setting two places',
+        explanation: 'It sounds like habit still reaches automatically for someone whose presence shaped everyday rituals.',
+        eventSummary: 'setting out two cups out of habit',
+        salience: 1.65,
+      },
+    ]);
+  }
+  if (hasAnyPhrase(norm, ['since dad died', 'since mom died', 'since mum died', 'since he died', 'since she died', 'passed away', 'died'])) {
+    return pickUnique([
+      {
+        state: 'grief',
+        motif: 'missing-someone',
+        headline: 'Time measured since the loss',
+        explanation: 'Months pass on the calendar, yet the absence stays deeply present inside ordinary days.',
+        eventSummary: 'carrying the time since losing someone loved',
+        salience: 1.75,
+      },
+    ]);
+  }
+  if (hasAnyPhrase(norm, ['dil halka', 'dil halka ho gaya', 'halka ho gaya', 'halka laga', 'sukoon', 'sukoon mila', 'maa ke saath', 'chai pi'])) {
+    return pickUnique([
+      {
+        state: 'relief',
+        motif: hasAnyPhrase(norm, ['maa', 'maa ke saath']) ? 'family-warmth' : 'recovery-return',
+        headline: hasAnyPhrase(norm, ['maa', 'maa ke saath']) ? 'Warmth and relief over tea with Maa' : 'A lighter heart settling in',
+        explanation: 'Sharing unhurried warmth with someone close let the tightness lift and your heart feel genuinely lighter.',
+        eventSummary: hasAnyPhrase(norm, ['maa', 'maa ke saath']) ? 'having tea with Maa and feeling lighter' : 'feeling the weight lift from your chest',
+        salience: 1.75,
+      },
+    ]);
+  }
   if (hasAnyPhrase(norm, ['pushed back', 'pushback', 'flared up'])) {
     return pickUnique([
       {
@@ -3389,6 +3618,150 @@ function buildExperienceMoments(
     ];
   }
 
+  // Archetype 3b: Quiet Accomplishment + Feeling Seen ("culmination", e.g. piano + Mum listening + "She clapped")
+  if (relationship === 'culmination' && clauses.length >= 2) {
+    const achClause =
+      clauses.find((c) =>
+        hasAnyPhrase(normalizeForPhraseMatch(c.text), [
+          'finally played', 'without stopping', 'got through the whole', 'finally managed to',
+          'finished the whole', 'ran the whole', 'from scratch', 'nailed it',
+        ])
+      ) ?? clauses[0];
+    const witnessClauses = clauses.filter(
+      (c) =>
+        c.index !== achClause.index &&
+        hasAnyPhrase(normalizeForPhraseMatch(c.text), [
+          'clapped', 'applauded', 'was listening from', 'listening from the', 'beamed',
+          'smiled across', 'waited up for me', 'made me tea', 'saved me a plate',
+        ])
+    );
+    const built: Array<Omit<ExperienceMoment, 'role' | 'weight'> & { rawW: number }> = [
+      {
+        id: 'moment-accomplishment',
+        position: posForClause(achClause.index),
+        emotion: 'joy',
+        state: 'pride',
+        motif: 'achievement-light',
+        rawW: 0.44,
+        intensity: 0.78,
+        headline: 'Quiet, hard-earned triumph',
+        explanation: 'This reads like quiet, steady pride after finally carrying the whole effort all the way through.',
+        quote: truncateQuoteCleanly(achClause.text, 135),
+        confidence: round4(Math.max(confidence, 0.76)),
+        eventSummary: extractEventSummary(achClause.text, 'achievement-light'),
+        landingTone: describeLandingTone('pride', false),
+        source: 'inferred',
+      },
+    ];
+    if (witnessClauses.length >= 2) {
+      const listenClause = witnessClauses[0];
+      const clapClause = witnessClauses[witnessClauses.length - 1];
+      built.push({
+        id: 'moment-witness',
+        position: posForClause(listenClause.index),
+        emotion: 'gratitude',
+        state: 'intimacy',
+        motif: 'family-warmth',
+        rawW: 0.24,
+        intensity: 0.7,
+        headline: 'Quietly witnessed from nearby',
+        explanation: 'It sounds like there was real warmth in realizing someone close was paying attention without making a fuss.',
+        quote: truncateQuoteCleanly(listenClause.text, 135),
+        confidence: round4(Math.max(confidence, 0.74)),
+        eventSummary: extractEventSummary(listenClause.text, 'family-warmth'),
+        landingTone: describeLandingTone('intimacy', false),
+        source: 'inferred',
+      });
+      built.push({
+        id: 'moment-applause',
+        position: posForClause(clapClause.index),
+        emotion: 'gratitude',
+        state: 'tenderness',
+        motif: 'family-warmth',
+        rawW: 0.32,
+        intensity: 0.82,
+        headline: 'Seen and celebrated',
+        explanation: 'That simple gesture reads like genuine affection and pride reflected right back at you.',
+        quote: truncateQuoteCleanly(clapClause.text, 135),
+        confidence: round4(Math.max(confidence, 0.78)),
+        eventSummary: extractEventSummary(clapClause.text, 'family-warmth'),
+        landingTone: describeLandingTone('tenderness', false),
+        source: 'inferred',
+      });
+    } else if (witnessClauses.length === 1) {
+      const wClause = witnessClauses[0];
+      built.push({
+        id: 'moment-applause',
+        position: posForClause(wClause.index),
+        emotion: 'gratitude',
+        state: 'tenderness',
+        motif: 'family-warmth',
+        rawW: 0.56,
+        intensity: 0.82,
+        headline: 'Seen and celebrated',
+        explanation: 'It sounds like being quietly noticed and celebrated turned a private milestone into shared warmth.',
+        quote: truncateQuoteCleanly(wClause.text, 135),
+        confidence: round4(Math.max(confidence, 0.78)),
+        eventSummary: extractEventSummary(wClause.text, 'family-warmth'),
+        landingTone: describeLandingTone('tenderness', false),
+        source: 'inferred',
+      });
+    }
+    const totalW = built.reduce((s, b) => s + b.rawW, 0) || 1;
+    const sortedRank = [...built].sort((a, b) => b.rawW - a.rawW);
+    const roles = new Map<string, 'dominant' | 'supporting' | 'accent'>();
+    sortedRank.forEach((b, i) => roles.set(b.id, i === 0 ? 'dominant' : i === 1 ? 'supporting' : 'accent'));
+    const out: ExperienceMoment[] = built.map((b) => ({
+      id: b.id,
+      role: roles.get(b.id) ?? 'supporting',
+      position: b.position,
+      emotion: b.emotion,
+      state: b.state,
+      motif: b.motif,
+      weight: round4(b.rawW / totalW),
+      intensity: b.intensity,
+      headline: b.headline,
+      explanation: b.explanation,
+      quote: b.quote,
+      confidence: b.confidence,
+      eventSummary: b.eventSummary,
+      landingTone: b.landingTone,
+      source: b.source,
+    }));
+    const rem = round4(1 - out.reduce((s, m) => s + m.weight, 0));
+    if (out.length > 0) out[0].weight = round4(out[0].weight + rem);
+    return out;
+  }
+
+  // Archetype 3c: Brief explicit high-heat anger ("I am furious.")
+  if (
+    clauses.length === 1 &&
+    wordCount <= 8 &&
+    emotions[0]?.id === 'frustration' &&
+    states[0] === 'anger' &&
+    hasAnyPhrase(fullLower, ['furious', 'livid', 'enraged', 'seething', 'fuming', 'rage'])
+  ) {
+    const q = truncateQuoteCleanly(originalText, 120);
+    return [
+      {
+        id: 'moment-1',
+        role: 'dominant',
+        position: 0.5,
+        emotion: 'frustration',
+        state: 'anger',
+        weight: 1,
+        intensity: Math.max(0.84, emotions[0]?.intensity ?? 0.85),
+        headline: 'Unfiltered heat of anger',
+        explanation: 'Stating it that plainly carries direct, high-voltage anger without softening the edge.',
+        quote: q,
+        confidence: round4(Math.max(confidence, 0.72)),
+        eventSummary: extractEventSummary(originalText),
+        landingTone: 'hot anger',
+        source: 'explicit',
+      },
+    ];
+  }
+
   // Universal clause/beat-driven multi-moment builder for sarcastic, heavy, conflicted, angry,
   // anxious, stalled, or grieving entries (works regardless of whether any fatigue word appears!).
   const primary = emotions[0]?.id ?? 'calm';
@@ -3471,12 +3844,24 @@ function buildExperienceMoments(
   const rawBuilt: Array<Omit<ExperienceMoment, 'role' | 'weight'> & { rawW: number }> = [];
   for (let idx = 0; idx < chosenEmotions.length; idx += 1) {
     const score = chosenEmotions[idx];
+    // Evidence-integrity guard: never fabricate a fallback clause[0] quote for a weak unquoted secondary emotion
+    if (idx > 0 && !score.quote && score.weight < 0.18) {
+      continue;
+    }
     const { pos, clauseIdx } = findPositionForScore(score, idx);
     const quote = truncateQuoteCleanly(score.quote ?? (clauses[clauseIdx]?.text ?? originalText), 135);
     const quoteNorm = quote.toLowerCase();
 
-    // Avoid redundant accent moments on a single-clause harmonic entry whose quote duplicates an earlier moment
-    if (idx > 0 && clauses.length === 1 && usedMomentQuotes.has(quoteNorm) && relationship !== 'coexisting-tension') {
+    // Avoid redundant accent moments duplicating OR strictly substring-repeating an earlier moment's quote
+    if (idx > 0 && relationship !== 'coexisting-tension' && usedMomentQuotes.has(quoteNorm)) {
+      continue;
+    }
+    if (
+      idx > 0 &&
+      Array.from(usedMomentQuotes).some(
+        (prevQ) => prevQ === quoteNorm || (quoteNorm.length >= 6 && prevQ.includes(quoteNorm))
+      )
+    ) {
       continue;
     }
     usedMomentQuotes.add(quoteNorm);
@@ -3614,6 +3999,29 @@ export function generateGroundedTitle(
     return opts[seed % opts.length];
   }
 
+  // Culmination (quiet accomplishment + feeling seen)
+  if (relationship === 'culmination') {
+    const opts = ['Warm Light After the Last Note', 'Quiet Triumph Shared in Warmth'];
+    return opts[seed % opts.length];
+  }
+
+  // Bereavement ritual absence ("two cups ... Dad died ... put one back")
+  if (fullLower && hasAnyPhrase(fullLower, ['two cups', 'put one back']) && states.includes('grief')) {
+    const opts = ['One Cup Returned to Silence', 'Empty Place at Tea'];
+    return opts[seed % opts.length];
+  }
+
+  // Explicit simultaneous joy/excitement + heartbreak (NEVER sequential "Turning Toward"!)
+  if (
+    relationship === 'coexisting-tension' &&
+    states.includes('grief') &&
+    (emotions.some((e) => e.id === 'excitement' || e.id === 'joy')) &&
+    !motifs.includes('achievement-light')
+  ) {
+    const opts = ['Bright Joy Beside Heartbreak', 'Gold and Indigo Held Together'];
+    return opts[seed % opts.length];
+  }
+
   // Experiential grounded archetype titles (all 2-5 words, zero dashes)
   if (motifs.includes('work-rhythm') && (states.includes('fatigue') || states.includes('contentment')) && (motifs.includes('family-warmth') || motifs.includes('reading-solitude')) && !emotions.some((e) => e.id === 'frustration')) {
     return 'The Evening After Effort';
@@ -3682,6 +4090,10 @@ export function generateGroundedTitle(
   }
   if (primaryState === 'envy') {
     const opts = ['Taut Edge of Comparison', 'Sharp Shadow of Wanting'];
+    return opts[seed % opts.length];
+  }
+  if (primaryState === 'anger' && primary === 'frustration' && (!secondary || secondary.weight < 0.25)) {
+    const opts = ['Crimson Heat Against Stone', 'Sharp Fire in Dark Ink', 'Raw Heat of Anger'];
     return opts[seed % opts.length];
   }
 
@@ -3789,6 +4201,44 @@ export function generateGroundedReflection(
       quitHit
         ? 'It sounds like exhaustion and frustration pushed you close to walking away for good, leaving a heavy, drained flatness behind.'
         : 'This reads like a bleak, draining day where effort felt spent with nothing worthwhile left to show for it.'
+    );
+  }
+
+  // Culmination reflection (inferred quiet pride + feeling seen — tentative OARS framing!)
+  if (relationship === 'culmination') {
+    return sanitizeNoDashes(
+      'This reads like quiet, hard-earned pride crowned by the warmth of being genuinely seen and celebrated.'
+    );
+  }
+
+  // Bereavement ritual absence reflection
+  if (fullLower && hasAnyPhrase(fullLower, ['two cups', 'put one back']) && states.includes('grief')) {
+    return sanitizeNoDashes(
+      'This reads like deep, lingering grief held inside an everyday habit, where putting the second cup away brings the absence back into focus.'
+    );
+  }
+
+  // Explicit simultaneous excitement/joy + heartbreak reflection (zero invented laughter!)
+  if (
+    relationship === 'coexisting-tension' &&
+    states.includes('grief') &&
+    emotions.some((e) => e.id === 'excitement' || e.id === 'joy') &&
+    !motifs.includes('achievement-light')
+  ) {
+    return sanitizeNoDashes(
+      'Your words hold genuine excitement for good news right alongside the real ache of parting, letting both stay fully present at once.'
+    );
+  }
+
+  // Direct high-heat anger without over-hedging ("I am furious.")
+  if (
+    primaryState === 'anger' &&
+    fullLower &&
+    hasAnyPhrase(fullLower, ['furious', 'livid', 'enraged', 'seething', 'fuming', 'rage']) &&
+    emotions[0]?.id === 'frustration'
+  ) {
+    return sanitizeNoDashes(
+      'There is real heat and sharp anger in these words, direct and clear in its force.'
     );
   }
 
@@ -3981,6 +4431,7 @@ const GENERIC_SKIP_NOUNS = new Set([
   'nothing', 'everyone', 'nobody', 'someone', 'today', 'tonight', 'morning', 'afternoon',
   'evening', 'night', 'end', 'start', 'whole', 'rest', 'front', 'back', 'side', 'room', 'life',
   'first', 'second', 'third', 'last', 'next', 'best', 'worst', 'own', 'same', 'door', 'face',
+  'train', 'shirt', 'coffee',
 ]);
 
 /**
@@ -3996,6 +4447,15 @@ function extractGroundedAnchor(
 
   if (has(['could have been an email'])) {
     return { phrase: 'that meeting that could have been an email', kind: 'meeting-drudgery' };
+  }
+  if (has(['missed my train', 'missed the train', 'missed my bus', 'spilled coffee']) && has(['got rejected', 'rejected again', 'rejected'])) {
+    return { phrase: 'that cascade of setbacks', kind: 'work-pileup' };
+  }
+  if (has(['got rejected', 'rejected again'])) {
+    return { phrase: 'that rejection', kind: 'work-setback' };
+  }
+  if (has(['missed my train', 'missed the train'])) {
+    return { phrase: 'missing the train', kind: 'commute' };
   }
   if (has(['threw me under the bus', 'thrown under the bus'])) {
     return { phrase: 'being thrown under the bus', kind: 'thrown-under-bus' };
@@ -4328,6 +4788,9 @@ function generateReflectiveQuestion(
     if (anchor?.kind === 'work-general' || anchor?.kind === 'generic-noun') {
       return `Which part of ${anchor.phrase} rubbed against your patience hardest today?`;
     }
+    if (primaryState === 'anger') {
+      return 'What crossed the line today that sparked this anger so sharply?';
+    }
     return 'What was the turning point where today shifted from ordinary friction into genuine exasperation?';
   }
 
@@ -4466,12 +4929,368 @@ function deduplicateMomentExplanations(
   });
 }
 
+const EXPLICIT_AFFECT_WORDS = new Set([
+  'happy', 'joy', 'joyful', 'glad', 'delighted', 'thrilled', 'excited', 'elated', 'ecstatic',
+  'calm', 'peaceful', 'relaxed', 'content', 'relieved', 'relief', 'serene',
+  'grateful', 'thankful', 'blessed', 'appreciative', 'loved', 'tender', 'tenderness',
+  'hopeful', 'optimistic', 'encouraged', 'proud', 'pride', 'accomplished',
+  'nostalgic', 'wistful', 'bittersweet',
+  'sad', 'heartbroken', 'grief', 'grieving', 'lonely', 'loneliness', 'depressed', 'miserable', 'empty', 'numb',
+  'anxious', 'anxiety', 'afraid', 'scared', 'terrified', 'worried', 'nervous', 'overwhelmed', 'panicked', 'tension', 'dread',
+  'angry', 'anger', 'furious', 'livid', 'seething', 'frustrated', 'exasperated', 'irritated', 'annoyed', 'fed', 'mad',
+  'ashamed', 'shame', 'humiliated', 'embarrassed', 'guilty', 'guilt', 'remorse', 'regret',
+  'disappointed', 'deflated', 'letdown', 'bored', 'boredom', 'envious', 'envy', 'jealous',
+  'amazed', 'awe', 'wonder', 'mesmerized', 'exhausted', 'tired', 'drained', 'weary',
+  'khush', 'khushi', 'sukoon', 'udaas', 'akela', 'gussa', 'pareshan', 'halka',
+]);
+
+function detectMomentSource(quote: string): 'explicit' | 'inferred' {
+  const words = quote.toLowerCase().replace(/[^a-z'\s]+/g, ' ').split(/\s+/).filter(Boolean);
+  return words.some((w) => EXPLICIT_AFFECT_WORDS.has(w)) ? 'explicit' : 'inferred';
+}
+
+const POSITIVE_EMOTIONS = new Set<EmotionId>(['joy', 'excitement', 'calm', 'gratitude', 'hope', 'wonder']);
+const NEGATIVE_EMOTIONS = new Set<EmotionId>(['melancholy', 'anxiety', 'frustration']);
+
+/**
+ * HARD INVARIANT (#97 item 7): Quote-to-Emotion Evidence Integrity Gate.
+ * Never attach a negative/anxious/grieving quote to a positive moment, and never attach a purely
+ * positive quote to a negative moment (unless `sarcasmDetected`). Drops contradicted secondary
+ * moments rather than fabricating or misattributing evidence, and annotates `source`.
+ */
+function validateMomentsEvidenceIntegrity(
+  moments: ExperienceMoment[],
+  clauses: ClauseSummary[],
+  sarcasmDetected: boolean,
+  isNeutral: boolean
+): ExperienceMoment[] {
+  if (isNeutral || moments.length === 0) {
+    return moments.map((m) => ({ ...m, source: m.source ?? 'inferred' }));
+  }
+
+  const findClauseForQuote = (quote: string): ClauseSummary | undefined => {
+    const base = (quote.endsWith('...') ? quote.slice(0, -3) : quote).trim().toLowerCase();
+    if (!base) return undefined;
+    return clauses.find((c) => {
+      const ct = c.text.toLowerCase();
+      return ct.includes(base) || base.includes(ct);
+    });
+  };
+
+  const valid: ExperienceMoment[] = [];
+  for (let i = 0; i < moments.length; i += 1) {
+    const m = moments[i];
+    const matched = findClauseForQuote(m.quote);
+
+    if (matched && valid.length >= 1) {
+      const hasPosSignal = matched.scores.joy + matched.scores.gratitude + matched.scores.calm + matched.scores.hope + matched.scores.excitement + matched.scores.wonder >= 0.35;
+      const hasNegSignal = matched.scores.melancholy + matched.scores.anxiety + matched.scores.frustration >= 0.35;
+
+      // Positive moment citing a strictly negative clause (e.g., "Quiet gladness" citing "I woke up anxious and afraid") -> DROP!
+      if (POSITIVE_EMOTIONS.has(m.emotion) && matched.valence <= -0.18 && hasNegSignal && !hasPosSignal) {
+        continue;
+      }
+      // Negative moment citing a strictly positive clause without sarcasm -> DROP!
+      if (!sarcasmDetected && NEGATIVE_EMOTIONS.has(m.emotion) && matched.valence >= 0.25 && hasPosSignal && !hasNegSignal) {
+        continue;
+      }
+    }
+
+    valid.push({
+      ...m,
+      source: m.source ?? detectMomentSource(m.quote),
+    });
+  }
+
+  const kept = valid.length > 0 ? valid : [{ ...moments[0], source: moments[0].source ?? detectMomentSource(moments[0].quote) }];
+  if (kept.length !== moments.length) {
+    const sumW = kept.reduce((s, m) => s + Math.max(0.05, m.weight), 0) || 1;
+    for (let i = 0; i < kept.length; i += 1) {
+      kept[i].weight = round4(Math.max(0.05, kept[i].weight) / sumW);
+    }
+    const rem = round4(1 - kept.reduce((s, m) => s + m.weight, 0));
+    kept[0].weight = round4(kept[0].weight + rem);
+    if (!kept.some((m) => m.role === 'dominant')) {
+      kept[0].role = 'dominant';
+    }
+  }
+  return kept;
+}
+
+function resolveEmotionalCenter(
+  originalText: string,
+  clauses: ClauseSummary[],
+  moments: ExperienceMoment[],
+  correction?: ArtistCorrection
+): string | undefined {
+  if (correction?.emphasizedQuote && correction.emphasizedQuote.trim().length >= 3) {
+    return truncateQuoteCleanly(correction.emphasizedQuote, 120);
+  }
+  const ritualClause = clauses.find((c) =>
+    hasAnyPhrase(normalizeForPhraseMatch(c.text), ['put one back in the cupboard', 'put one back', 'she clapped', 'he clapped', 'they clapped'])
+  );
+  if (ritualClause) {
+    return truncateQuoteCleanly(ritualClause.text, 120);
+  }
+  const dom = moments.find((m) => m.role === 'dominant') ?? moments[0];
+  if (dom?.quote && dom.quote.trim().length >= 3) {
+    return dom.quote;
+  }
+  const clean = truncateQuoteCleanly(originalText, 120);
+  return clean.length >= 3 ? clean : undefined;
+}
+
+function buildClarificationPrompt(fullLower: string, wordCount: number): string {
+  if (hasAnyPhrase(fullLower, ['milk', 'groceries', 'laundry', 'bus', 'commute', 'dishes', 'errands', 'cleaned', 'desk', 'office', 'email'])) {
+    return 'Was today simply ordinary, or was something heavier or brighter sitting underneath the routine?';
+  }
+  if (wordCount <= 4) {
+    return 'There is only a small glimpse here so far. How did today actually feel underneath?';
+  }
+  return 'These lines read matter-of-fact on the surface. What feeling sat closest underneath while it happened?';
+}
+
+interface StatePreset {
+  emotion: EmotionId;
+  valence: number;
+  arousal: number;
+  composition: CompositionId;
+  title: string;
+  reflection: string;
+  headline: string;
+  explanation: string;
+}
+
+const STATE_CORRECTION_PRESETS: Record<ExperientialState, StatePreset> = {
+  pride: {
+    emotion: 'joy',
+    valence: 0.72,
+    arousal: 0.56,
+    composition: 'ascent',
+    title: 'Warm Light of Accomplishment',
+    reflection: 'Centered on what made you feel proud, your words glow with hard-earned warmth and quiet confidence.',
+    headline: 'Grounded sense of pride',
+    explanation: 'You marked this moment as one of genuine pride, anchoring the painting in rising golden warmth.',
+  },
+  tenderness: {
+    emotion: 'gratitude',
+    valence: 0.74,
+    arousal: 0.34,
+    composition: 'embrace',
+    title: 'Held Warm in Quiet Affection',
+    reflection: 'Centered on feeling loved and cared for, your day gathers into soft, luminous warmth.',
+    headline: 'Warmth of feeling loved',
+    explanation: 'You highlighted this moment for the tenderness and affection it carried, drawing rose warmth to the center.',
+  },
+  intimacy: {
+    emotion: 'gratitude',
+    valence: 0.7,
+    arousal: 0.38,
+    composition: 'embrace',
+    title: 'Closeness Held in Warmth',
+    reflection: 'Centered on closeness, these lines rest in sincere gratitude for being truly met by someone near.',
+    headline: 'Quiet warmth of closeness',
+    explanation: 'You centered the painting on feeling close and understood right at this moment.',
+  },
+  relief: {
+    emotion: 'calm',
+    valence: 0.55,
+    arousal: 0.28,
+    composition: 'horizon',
+    title: 'Clear Air After Tension',
+    reflection: 'Centered on relief, the weight loosens and opens out into steady, breathable ease.',
+    headline: 'Exhale of genuine relief',
+    explanation: 'You named this as the moment tension finally gave way to real relief.',
+  },
+  grief: {
+    emotion: 'melancholy',
+    valence: -0.76,
+    arousal: 0.24,
+    composition: 'descent',
+    title: 'Quiet Weight of Absence',
+    reflection: 'Centered on grief, the painting holds space for a deep loss without trying to smooth over its edges.',
+    headline: 'Deep weight of grief',
+    explanation: 'You pointed to this moment as carrying real grief, anchoring the canvas in honest stillness and depth.',
+  },
+  loneliness: {
+    emotion: 'melancholy',
+    valence: -0.62,
+    arousal: 0.22,
+    composition: 'solitude',
+    title: 'Empty Space in Indigo',
+    reflection: 'Centered on loneliness, the day settles into the quiet hollowness of wishing for warmer company.',
+    headline: 'Hollow ache of loneliness',
+    explanation: 'You identified this passage as carrying real loneliness inside the rest of the day.',
+  },
+  anger: {
+    emotion: 'frustration',
+    valence: -0.74,
+    arousal: 0.86,
+    composition: 'collision',
+    title: 'Sharp Heat Against Stone',
+    reflection: 'Centered on anger, the day carries real heat and sharp tension where a boundary was crossed.',
+    headline: 'Sharp heat of anger',
+    explanation: 'You named this moment as genuine anger, bringing decisive dark-crimson contrast to the center.',
+  },
+  exasperation: {
+    emotion: 'frustration',
+    valence: -0.64,
+    arousal: 0.68,
+    composition: 'collision',
+    title: 'Dry Friction Wearing Thin',
+    reflection: 'Centered on exasperation, the day reads like patience worn thin against stubborn resistance.',
+    headline: 'Worn-down exasperation',
+    explanation: 'You marked this moment as where frustration and impatience landed sharpest.',
+  },
+  tension: {
+    emotion: 'anxiety',
+    valence: -0.58,
+    arousal: 0.78,
+    composition: 'labyrinth',
+    title: 'Tight Current in Slate',
+    reflection: 'Centered on anxiety, your day holds taut, restless energy bracing for what might unfold next.',
+    headline: 'Restless anxious tension',
+    explanation: 'You marked this passage as carrying real anxiety and braced unease.',
+  },
+  overwhelm: {
+    emotion: 'anxiety',
+    valence: -0.68,
+    arousal: 0.82,
+    composition: 'labyrinth',
+    title: 'Heavy Crowding Under Slate',
+    reflection: 'Centered on overwhelm, everything feels pressed together with very little room left to reset.',
+    headline: 'Weight of feeling overwhelmed',
+    explanation: 'You pointed to this moment as feeling stretched past capacity.',
+  },
+  contentment: {
+    emotion: 'calm',
+    valence: 0.52,
+    arousal: 0.24,
+    composition: 'horizon',
+    title: 'Steady Ground at Ease',
+    reflection: 'Centered on steady contentment, your day settles into grounded ease without rushing forward.',
+    headline: 'Quietly steady ease',
+    explanation: 'You named this moment as feeling quietly steady and settled.',
+  },
+  stillness: {
+    emotion: 'calm',
+    valence: 0.42,
+    arousal: 0.16,
+    composition: 'stillness',
+    title: 'Pale Air in Stillness',
+    reflection: 'Centered on stillness, the day narrows into an unhurried pause with open space around it.',
+    headline: 'Grounded stillness',
+    explanation: 'You highlighted this passage as a pocket of genuine stillness.',
+  },
+  anticipation: {
+    emotion: 'excitement',
+    valence: 0.66,
+    arousal: 0.78,
+    composition: 'eruption',
+    title: 'Bright Pulse Looking Ahead',
+    reflection: 'Centered on anticipation, your words lean forward with bright energy toward what comes next.',
+    headline: 'Bright forward anticipation',
+    explanation: 'You named this moment as sparking real eagerness for what lies ahead.',
+  },
+  ambivalence: {
+    emotion: 'nostalgia',
+    valence: -0.04,
+    arousal: 0.34,
+    composition: 'passage',
+    title: 'Two Currents Held Together',
+    reflection: 'Centered on mixed feelings, today holds more than one truth side by side without collapsing either.',
+    headline: 'Mixed feelings held together',
+    explanation: 'You named this moment as carrying layered, pulling-both-ways feelings.',
+  },
+  disappointment: {
+    emotion: 'melancholy',
+    valence: -0.6,
+    arousal: 0.28,
+    composition: 'descent',
+    title: 'Hollow Drop of Letdown',
+    reflection: 'Centered on disappointment, the day carries the honest deflation of hoping for a different outcome.',
+    headline: 'Honest deflation of letdown',
+    explanation: 'You named this moment as feeling let down and deflated.',
+  },
+  boredom: {
+    emotion: 'melancholy',
+    valence: -0.36,
+    arousal: 0.18,
+    composition: 'horizon',
+    title: 'Flat Grey Afternoon Clock',
+    reflection: 'Centered on boredom, the hours stretch flat and muted with very little spark pulling you forward.',
+    headline: 'Flat, unmoving hours',
+    explanation: 'You named this moment as feeling dull and disengaged.',
+  },
+  shame: {
+    emotion: 'melancholy',
+    valence: -0.7,
+    arousal: 0.46,
+    composition: 'descent',
+    title: 'Heavy Veil Turning Inward',
+    reflection: 'Centered on shame, the day carries that sharp, inward heat of feeling exposed.',
+    headline: 'Sharp sting of exposure',
+    explanation: 'You pointed to this moment as carrying a heavy sting of embarrassment or shame.',
+  },
+  guilt: {
+    emotion: 'melancholy',
+    valence: -0.66,
+    arousal: 0.42,
+    composition: 'descent',
+    title: 'Heavy Weight of Regret',
+    reflection: 'Centered on guilt, remorse lingers closely over what you wish had gone differently.',
+    headline: 'Lingering weight of remorse',
+    explanation: 'You named this moment as carrying genuine regret or guilt.',
+  },
+  envy: {
+    emotion: 'frustration',
+    valence: -0.58,
+    arousal: 0.62,
+    composition: 'collision',
+    title: 'Taut Edge of Comparison',
+    reflection: 'Centered on envy, watching someone else receive what you wanted left a taut, stinging edge.',
+    headline: 'Sharp edge of comparison',
+    explanation: 'You named this moment as stirring up real envy and comparison.',
+  },
+  fatigue: {
+    emotion: 'melancholy',
+    valence: -0.34,
+    arousal: 0.18,
+    composition: 'descent',
+    title: 'Tired Hands After Long Hours',
+    reflection: 'Centered on fatigue, your reserves feel genuinely spent after carrying a long day.',
+    headline: 'Honest physical tiredness',
+    explanation: 'You named this moment as real exhaustion asking simply to rest.',
+  },
+  focus: {
+    emotion: 'hope',
+    valence: 0.38,
+    arousal: 0.48,
+    composition: 'ascent',
+    title: 'Steady Rhythm of Focus',
+    reflection: 'Centered on focus, your day holds steady, deliberate concentration on what mattered.',
+    headline: 'Steady deliberate focus',
+    explanation: 'You named this moment as grounded, sustained focus.',
+  },
+  awe: {
+    emotion: 'wonder',
+    valence: 0.72,
+    arousal: 0.54,
+    composition: 'constellation',
+    title: 'Luminous Pause Under Open Sky',
+    reflection: 'Centered on awe, something vast or unexpected opened quiet room to marvel.',
+    headline: 'Open-eyed sense of wonder',
+    explanation: 'You named this moment as stirring real wonder and awe.',
+  },
+};
+
 export function applyArtistCorrection(
   originalText: string,
   clauses: ClauseSummary[],
   base: {
     emotions: EmotionScore[];
     arc: ArcPoint[];
+    valence: number;
     arousal: number;
     complexity: number;
     dimensions: ExperienceDimensions;
@@ -4485,8 +5304,18 @@ export function applyArtistCorrection(
     title: string;
     reflection: string;
     reflectiveQuestion?: string;
+    emotionalCenter?: string;
   },
-  correction: ArtistCorrection
+  correction: ArtistCorrection,
+  clarificationAnalysis?: {
+    primary: EmotionId;
+    primaryState?: ExperientialState;
+    valence: number;
+    arousal: number;
+    title: string;
+    reflection: string;
+    suggestedComposition: CompositionId;
+  }
 ): ExperienceOutput {
   const dimensions = { ...base.dimensions };
   let states = [...base.states];
@@ -4495,16 +5324,124 @@ export function applyArtistCorrection(
   let suggestedComposition = base.suggestedComposition;
   let moments = base.moments.map((m) => ({ ...m }));
   let adjustedEmotions = base.emotions.map((e) => ({ ...e }));
+  let adjustedValence = base.valence;
   let adjustedArousal = base.arousal;
   let adjustedComplexity = base.complexity;
   let title = base.title;
   let reflection = base.reflection;
   const reflectiveQuestion = base.reflectiveQuestion;
-  const confidence = base.confidence;
+  let emotionalCenter = base.emotionalCenter;
+  let confidence = base.confidence;
 
-  // 1. Handle emphasizedQuote: promote the matching passage to the dominant moment with boosted weight
-  if (correction.emphasizedQuote && correction.emphasizedQuote.trim().length >= 3) {
+  // 0. Handle explicit `emphasizedFeeling` ("What did this moment make you feel?") or `clarificationNote`
+  const chosenState: ExperientialState | undefined =
+    correction.emphasizedFeeling ??
+    (clarificationAnalysis && clarificationAnalysis.primaryState && clarificationAnalysis.primaryState !== 'ambivalence'
+      ? clarificationAnalysis.primaryState
+      : undefined);
+
+  if (chosenState) {
+    const preset = STATE_CORRECTION_PRESETS[chosenState];
+    states = [chosenState, ...states.filter((s) => s !== chosenState).slice(0, 3)];
+    suggestedComposition = preset.composition;
+    adjustedValence = preset.valence;
+    adjustedArousal = preset.arousal;
+    title = preset.title;
+    reflection =
+      clarificationAnalysis && !correction.emphasizedFeeling
+        ? sanitizeNoDashes(clarificationAnalysis.reflection)
+        : preset.reflection;
+    confidence = round4(Math.max(confidence, 0.88));
+    dimensions.intensity = round4(clamp01(Math.max(dimensions.intensity, 0.72)));
+    dimensions.energy = round4(clamp01(preset.arousal));
+    dimensions.significance = round4(clamp01(Math.max(dimensions.significance, 0.68)));
+    if (chosenState === 'pride' || chosenState === 'tenderness' || chosenState === 'intimacy' || chosenState === 'relief') {
+      dimensions.conflict = round4(clamp01(Math.min(dimensions.conflict, 0.22)));
+      dimensions.resolution = round4(clamp01(Math.max(dimensions.resolution, 0.76)));
+    }
+    if (chosenState === 'tenderness' || chosenState === 'intimacy') {
+      dimensions.connection = round4(clamp01(Math.max(dimensions.connection, 0.78)));
+    }
+
+    // Apply chosenState onto dominant/emphasized moment and emotion breakdown
+    const targetQuote =
+      correction.emphasizedQuote && correction.emphasizedQuote.trim().length >= 3
+        ? truncateQuoteCleanly(correction.emphasizedQuote, 120)
+        : moments[0]?.quote ?? truncateQuoteCleanly(originalText, 120);
+    emotionalCenter = targetQuote;
+
+    const matchedIdx = moments.findIndex(
+      (m) =>
+        m.quote.toLowerCase().includes(targetQuote.toLowerCase()) ||
+        targetQuote.toLowerCase().includes(m.quote.toLowerCase())
+    );
+    const updatedDom: ExperienceMoment = {
+      id: matchedIdx >= 0 ? moments[matchedIdx].id : 'moment-emphasized',
+      role: 'dominant',
+      position: matchedIdx >= 0 ? moments[matchedIdx].position : 0.65,
+      emotion: preset.emotion,
+      state: chosenState,
+      weight: moments.length <= 1 ? 1 : 0.66,
+      intensity: round4(clamp01(Math.max(0.78, dimensions.intensity))),
+      headline: preset.headline,
+      explanation: preset.explanation,
+      quote: targetQuote,
+      confidence: round4(confidence),
+      eventSummary: extractEventSummary(targetQuote),
+      landingTone: describeLandingTone(chosenState, false),
+      source: 'explicit',
+    };
+    const others = moments.filter((_, i) => i !== matchedIdx).slice(0, 2);
+    if (others.length === 0) {
+      moments = [updatedDom];
+    } else {
+      const restSum = others.reduce((s, m) => s + Math.max(0.05, m.weight), 0) || 1;
+      const rebalanced = others.map((m, i) => ({
+        ...m,
+        role: (i === 0 ? 'supporting' : 'accent') as 'supporting' | 'accent',
+        weight: round4(0.34 * (Math.max(0.05, m.weight) / restSum)),
+      }));
+      moments = [updatedDom, ...rebalanced];
+      const rem = round4(1 - moments.reduce((s, m) => s + m.weight, 0));
+      moments[0].weight = round4(moments[0].weight + rem);
+    }
+
+    // Sync emotions array with chosen preset emotion at index 0
+    const emoIdx = adjustedEmotions.findIndex((e) => e.id === preset.emotion);
+    if (emoIdx >= 0) {
+      const [picked] = adjustedEmotions.splice(emoIdx, 1);
+      picked.headline = preset.headline;
+      picked.explanation = preset.explanation;
+      picked.quote = targetQuote;
+      picked.intensity = updatedDom.intensity;
+      adjustedEmotions.unshift(picked);
+    } else {
+      adjustedEmotions.unshift({
+        id: preset.emotion,
+        label: EMOTION_LABELS[preset.emotion],
+        weight: 0.68,
+        intensity: updatedDom.intensity,
+        headline: preset.headline,
+        explanation: preset.explanation,
+        quote: targetQuote,
+      });
+      adjustedEmotions = adjustedEmotions.slice(0, 4);
+    }
+    if (adjustedEmotions.length === 1) {
+      adjustedEmotions[0].weight = 1;
+    } else {
+      adjustedEmotions[0].weight = 0.66;
+      const rSum = adjustedEmotions.slice(1).reduce((s, e) => s + Math.max(0.05, e.weight), 0) || 1;
+      for (let i = 1; i < adjustedEmotions.length; i += 1) {
+        adjustedEmotions[i].weight = round4(0.34 * (Math.max(0.05, adjustedEmotions[i].weight) / rSum));
+      }
+      const rem = round4(1 - adjustedEmotions.reduce((s, e) => s + e.weight, 0));
+      adjustedEmotions[0].weight = round4(adjustedEmotions[0].weight + rem);
+    }
+  } else if (correction.emphasizedQuote && correction.emphasizedQuote.trim().length >= 3) {
+    // 1. Handle emphasizedQuote without explicit emphasizedFeeling
     const targetLower = correction.emphasizedQuote.trim().toLowerCase();
+    emotionalCenter = truncateQuoteCleanly(correction.emphasizedQuote, 120);
     const existingIdx = moments.findIndex(
       (m) => m.quote.toLowerCase().includes(targetLower) || targetLower.includes(m.quote.toLowerCase())
     );
@@ -4539,6 +5476,7 @@ export function applyArtistCorrection(
         confidence: round4(Math.max(confidence, 0.85)),
         eventSummary: extractEventSummary(matchedClause?.text ?? exactQuote),
         landingTone: describeLandingTone(emphState, false),
+        source: 'explicit',
       };
       moments = [newDom, ...moments.slice(0, 2)];
     }
@@ -4732,8 +5670,11 @@ export function applyArtistCorrection(
     title,
     reflection,
     reflectiveQuestion,
+    ...(emotionalCenter ? { emotionalCenter } : {}),
+    needsClarification: false,
     adjustedPrimary: adjustedEmotions[0]?.id,
     adjustedEmotions,
+    adjustedValence,
     adjustedArousal,
     adjustedComplexity,
   };
@@ -4756,6 +5697,15 @@ export function buildExperienceLayer(params: {
   sarcasmDetected?: boolean;
   rawConfidence?: number;
   correction?: ArtistCorrection;
+  clarificationAnalysis?: {
+    primary: EmotionId;
+    primaryState?: ExperientialState;
+    valence: number;
+    arousal: number;
+    title: string;
+    reflection: string;
+    suggestedComposition: CompositionId;
+  };
 }): ExperienceOutput {
   const {
     originalText,
@@ -4774,6 +5724,7 @@ export function buildExperienceLayer(params: {
     sarcasmDetected = false,
     rawConfidence = 0.72,
     correction,
+    clarificationAnalysis,
   } = params;
 
   const fullLower = normalizeForPhraseMatch(originalText);
@@ -4930,7 +5881,17 @@ export function buildExperienceLayer(params: {
     fullLower
   );
 
-  const moments = deduplicateMomentExplanations(rawMoments, reflection, isNeutral);
+  const validatedMoments = validateMomentsEvidenceIntegrity(
+    rawMoments,
+    clauses,
+    sarcasmDetected,
+    isNeutral
+  );
+  const moments = deduplicateMomentExplanations(validatedMoments, reflection, isNeutral);
+  const emotionalCenter = resolveEmotionalCenter(originalText, clauses, moments, correction);
+  const hasClarificationOverride = Boolean(correction?.emphasizedFeeling || correction?.clarificationNote);
+  const needsClarification = isNeutral && wordCount > 0 && !hasClarificationOverride;
+  const clarificationPrompt = needsClarification ? buildClarificationPrompt(fullLower, wordCount) : undefined;
 
   const reflectiveQuestion = generateReflectiveQuestion(
     primary,
@@ -4959,15 +5920,25 @@ export function buildExperienceLayer(params: {
     title,
     reflection,
     reflectiveQuestion,
+    ...(emotionalCenter ? { emotionalCenter } : {}),
+    needsClarification,
+    ...(clarificationPrompt ? { clarificationPrompt } : {}),
   };
 
-  if (correction && (correction.toneShift || correction.emphasizedQuote)) {
+  if (
+    correction &&
+    (correction.toneShift ||
+      correction.emphasizedQuote ||
+      correction.emphasizedFeeling ||
+      correction.clarificationNote)
+  ) {
     return applyArtistCorrection(
       originalText,
       clauses,
       {
         emotions,
         arc,
+        valence,
         arousal,
         complexity,
         dimensions,
@@ -4981,8 +5952,10 @@ export function buildExperienceLayer(params: {
         title,
         reflection,
         reflectiveQuestion,
+        emotionalCenter,
       },
-      correction
+      correction,
+      clarificationAnalysis
     );
   }
 

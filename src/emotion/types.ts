@@ -50,7 +50,9 @@ export type EmotionalRelationship =
   | 'singular-focus'
   | 'harmonic-resonance'
   | 'chronological-shift'
-  | 'coexisting-tension';
+  | 'coexisting-tension'
+  | 'culmination'
+  | 'interrupted';
 
 export type CompositionId =
   | 'horizon'
@@ -93,11 +95,15 @@ export interface ExperienceMoment {
   confidence?: number;      // 0..1 calibrated reading confidence
   eventSummary?: string;    // Plain description of what happened in that clause
   landingTone?: string;     // Plain description of how it landed emotionally
+  source?: 'explicit' | 'inferred'; // Whether the feeling was stated explicitly or inferred from scene/actions
+  isReflectionLayer?: boolean;      // True when appended as a follow-up reflection glaze layer
 }
 
 export interface ArtistCorrection {
   toneShift?: 'more-peaceful' | 'more-intense' | 'more-complicated' | 'more-minimal';
   emphasizedQuote?: string;
+  emphasizedFeeling?: ExperientialState;
+  clarificationNote?: string;
 }
 
 export interface EmotionScore {
@@ -133,11 +139,15 @@ export interface EmotionAnalysis {
   motifs: LifeMotifId[];
   relationship: EmotionalRelationship;
   suggestedComposition: CompositionId;
-  moments: ExperienceMoment[]; // 1 to 3 hierarchical moments (dominant, supporting?, accent?)
+  moments: ExperienceMoment[]; // 1 to 3 hierarchical moments (or up to 4 when a reflection layer is appended)
   reflectiveQuestion?: string; // One understated, non-preachy question grounded in the entry, NO em-dashes
   confidence?: number;         // 0..1 calibrated overall reading confidence
   primaryState?: ExperientialState; // Widened Cowen & Keltner primary state label
   sarcasmDetected?: boolean;   // True when deadpan irony or sarcastic praise incongruity was detected
+  emotionalCenter?: string;    // Verbatim anchor phrase carrying the emotional center of the entry
+  needsClarification?: boolean; // True only when local confidence is genuinely low with no clear implicit/explicit signal
+  clarificationPrompt?: string; // One curious, entry-grounded question shown before painting when uncertain
+  interpretationSource?: 'local' | 'gemini'; // Which interpreter produced this reading
 }
 
 export interface ExampleDay {

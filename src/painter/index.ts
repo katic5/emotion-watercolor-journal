@@ -313,8 +313,8 @@ export function getEmotionAmbientColors(analysis: EmotionAnalysis): [string, str
 export function exportPaintingDataUrl(
   analysis: EmotionAnalysis,
   seedOffset = 0,
-  width = 1600,
-  height = 1200
+  width = 2400,
+  height = 1800
 ): string {
   if (typeof document === 'undefined') {
     return '';
@@ -331,15 +331,16 @@ export function exportPaintingDataUrl(
     plan,
     metrics.logicalWidth,
     metrics.logicalHeight,
-    metrics.dpr
+    metrics.dpr,
+    { highResExport: true }
   );
   renderCompositionFrame(ctx, resources, 1, null);
   return offscreen.toDataURL('image/png');
 }
 
 /**
- * Renders a museum-style archival cotton postcard PNG (thick warm paper mat around the
- * finished watercolor painting + understated italic title and date beneath).
+ * Renders a print-grade museum archival cotton postcard PNG (2400x3000 default, thick warm paper
+ * mat around the high-resolution watercolor painting + crisp high-contrast title, date, and pigments).
  */
 export function exportPostcardDataUrl(
   analysis: EmotionAnalysis,
@@ -348,8 +349,8 @@ export function exportPostcardDataUrl(
   if (typeof document === 'undefined') {
     return '';
   }
-  const width = Math.max(400, Math.round(options.width ?? 1400));
-  const height = Math.max(500, Math.round(options.height ?? 1750));
+  const width = Math.max(400, Math.round(options.width ?? 2400));
+  const height = Math.max(500, Math.round(options.height ?? 3000));
 
   const card = document.createElement('canvas');
   card.width = width;
@@ -371,17 +372,17 @@ export function exportPostcardDataUrl(
   const minSide = Math.min(width, height);
   const outerInset = Math.round(minSide * 0.036);
   ctx.save();
-  ctx.strokeStyle = 'rgba(115, 102, 88, 0.14)';
-  ctx.lineWidth = Math.max(1, minSide * 0.0014);
+  ctx.strokeStyle = 'rgba(92, 82, 72, 0.18)';
+  ctx.lineWidth = Math.max(1.5, minSide * 0.0014);
   ctx.strokeRect(outerInset, outerInset, width - outerInset * 2, height - outerInset * 2);
   ctx.restore();
 
-  // 2. Fit the 4:3 watercolor artwork cleanly inside the inner mat ABOVE a guaranteed caption band
-  //    so title, date, and pigment plate note NEVER clip or touch the hairline at any aspect ratio!
-  const innerTop = outerInset + Math.round(minSide * 0.058);
+  // 2. Fit the 4:3 watercolor artwork cleanly inside the inner mat ABOVE a generous ~21% caption band
+  //    so title, prominent date, and pigment plate note NEVER clip or crowd at any aspect ratio!
+  const innerTop = outerInset + Math.round(minSide * 0.056);
   const innerBottom = height - outerInset;
-  const captionBandH = Math.max(Math.round(height * 0.195), Math.round(minSide * 0.215));
-  const sidePad = Math.round(minSide * 0.065);
+  const captionBandH = Math.max(Math.round(height * 0.215), Math.round(minSide * 0.24));
+  const sidePad = Math.round(minSide * 0.06);
   const maxArtW = Math.max(120, width - (outerInset + sidePad) * 2);
   const maxArtH = Math.max(90, innerBottom - captionBandH - innerTop);
 
@@ -399,25 +400,25 @@ export function exportPostcardDataUrl(
   artCanvas.height = artH;
   const artCtx = artCanvas.getContext('2d');
   if (artCtx) {
-    const resources = prepareRenderResources(plan, artW, artH, 1);
+    const resources = prepareRenderResources(plan, artW, artH, 1, { highResExport: true });
     renderCompositionFrame(artCtx, resources, 1, null);
 
     // Delicate physical shadow + plate-mark hairline around the inset artwork
     ctx.save();
-    ctx.shadowColor = 'rgba(54, 46, 38, 0.12)';
+    ctx.shadowColor = 'rgba(48, 40, 32, 0.14)';
     ctx.shadowBlur = Math.round(minSide * 0.02);
     ctx.shadowOffsetY = Math.round(minSide * 0.008);
     ctx.drawImage(artCanvas, artX, artY, artW, artH);
     ctx.restore();
 
     ctx.save();
-    ctx.strokeStyle = 'rgba(92, 82, 72, 0.14)';
-    ctx.lineWidth = Math.max(1, minSide * 0.0012);
+    ctx.strokeStyle = 'rgba(84, 74, 64, 0.18)';
+    ctx.lineWidth = Math.max(1.2, minSide * 0.0012);
     ctx.strokeRect(artX, artY, artW, artH);
     ctx.restore();
   }
 
-  // 3. Museum-placard italic serif typography centered inside the guaranteed lower caption band
+  // 3. Print-grade archival placard typography: deep charcoal title + prominent high-contrast date!
   const titleText = (options.title ?? analysis.title ?? 'Untitled Day').trim();
   const dateText = (
     options.dateLabel ??
@@ -430,36 +431,37 @@ export function exportPostcardDataUrl(
   const pigmentSummary = plan.regions
     .map((r) => r.pigmentName)
     .filter((v, i, arr) => arr.indexOf(v) === i)
-    .slice(0, 3)
+    .slice(0, 4)
     .join(', ');
 
   const textCenterX = width * 0.5;
   const captionTop = artY + artH;
-  const availableCaptionH = Math.max(60, innerBottom - captionTop);
-  const titleSize = Math.round(Math.min(minSide * 0.036, availableCaptionH * 0.21));
-  const dateSize = Math.round(Math.max(12, titleSize * 0.49));
-  const noteSize = Math.round(Math.max(11, titleSize * 0.37));
+  const availableCaptionH = Math.max(80, innerBottom - captionTop);
+  const titleSize = Math.round(Math.min(width * 0.041, availableCaptionH * 0.22));
+  const dateSize = Math.round(Math.max(16, Math.min(width * 0.025, titleSize * 0.62)));
+  const noteSize = Math.round(Math.max(13, Math.min(width * 0.017, titleSize * 0.42)));
 
-  const lineGap1 = Math.round(titleSize * 1.05);
-  const lineGap2 = Math.round(titleSize * 0.78);
+  const lineGap1 = Math.round(titleSize * 1.18);
+  const lineGap2 = Math.round(dateSize * 1.35);
   const totalTextBlockH = pigmentSummary ? lineGap1 + lineGap2 : lineGap1;
-  const titleY = Math.round(captionTop + (availableCaptionH - totalTextBlockH) * 0.48);
+  const titleY = Math.round(captionTop + (availableCaptionH - totalTextBlockH) * 0.46);
 
   ctx.save();
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
   ctx.font = `italic 400 ${titleSize}px "Newsreader", Georgia, "Times New Roman", serif`;
-  ctx.fillStyle = '#2f2924';
+  ctx.fillStyle = '#241f1b';
   ctx.fillText(titleText, textCenterX, titleY, artW * 0.94);
 
-  ctx.font = `italic 400 ${dateSize}px "Newsreader", Georgia, serif`;
-  ctx.fillStyle = '#746a60';
+  // Prominent, high-contrast archival ink date (> 9:1 WCAG AAA contrast on warm cotton rag!)
+  ctx.font = `500 ${dateSize}px "Newsreader", Georgia, "Times New Roman", serif`;
+  ctx.fillStyle = '#3b332c';
   ctx.fillText(dateText, textCenterX, titleY + lineGap1, artW * 0.9);
 
   if (pigmentSummary) {
     ctx.font = `400 ${noteSize}px "Plus Jakarta Sans", -apple-system, sans-serif`;
-    ctx.fillStyle = '#91867b';
+    ctx.fillStyle = '#5a5047';
     ctx.fillText(pigmentSummary, textCenterX, titleY + lineGap1 + lineGap2, artW * 0.9);
   }
   ctx.restore();

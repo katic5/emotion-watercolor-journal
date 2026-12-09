@@ -983,6 +983,10 @@ const IRONIC_PRAISE_PHRASES = [
   'went exactly as planned',
   'could have been an email',
   'should have been an email',
+  'best day ever',
+  'living the dream',
+  'just my luck',
+  'love that for me',
 ];
 
 const HARD_SARCASM_INCONGRUITY_PHRASES = [
@@ -1005,6 +1009,8 @@ const DRUDGERY_OR_FRICTION_MARKERS = new Set([
   'deadlines', 'deadline', '6pm', '11pm', 'midnight', 'monday', 'again', 'still', 'hours',
   'wasted', 'down', 'late', 'outage', 'pointless', 'useless', 'overtime', 'hold', 'paperwork',
   'spreadsheet', 'chore', 'chores', 'nothing', 'tedious', 'boring', 'monotonous',
+  'spilled', 'rejected', 'rejection', 'missed', 'train', 'bus', 'flight', 'shirt', 'ruined',
+  'burned', 'locked', 'lost',
 ]);
 
 const GENUINE_WARMTH_SHIELD = new Set([
@@ -1077,16 +1083,46 @@ export function detectEntrySarcasm(
       joined.includes(' went exactly as planned ') ||
       joined.includes(' absolutely thrilled ') ||
       joined.includes(' just wonderful ') ||
-      joined.includes(' just fantastic ')
+      joined.includes(' just fantastic ') ||
+      joined.includes(' best day ever ') ||
+      joined.includes(' living the dream ') ||
+      joined.includes(' what a great day ') ||
+      joined.includes(' such a great day ') ||
+      joined.includes(' love that for me ')
     ) {
       return true;
     }
     return DEADPAN_OPENER_RE.test(trimmed);
   });
 
+  const sentenceHasMisfortune = sentences.map((s) => {
+    const joined = ` ${s.lowerWords.join(' ')} `;
+    if (
+      joined.includes(' missed my train ') ||
+      joined.includes(' missed the train ') ||
+      joined.includes(' missed my bus ') ||
+      joined.includes(' missed the bus ') ||
+      joined.includes(' missed my flight ') ||
+      joined.includes(' spilled coffee ') ||
+      joined.includes(' got rejected ') ||
+      joined.includes(' rejected again ') ||
+      joined.includes(' broken build ') ||
+      joined.includes(' stuck in traffic ') ||
+      joined.includes(' flat tire ') ||
+      joined.includes(' could have been an email ')
+    ) {
+      return true;
+    }
+    let hits = 0;
+    for (const w of s.lowerWords) {
+      if (DRUDGERY_OR_FRICTION_MARKERS.has(w)) hits += 1;
+    }
+    return hits >= 3;
+  });
+
   const sentenceFlags = [...hardFlags];
 
-  // Deadpan opener ("Great.") followed by "Another ..." or flat hyperbole -> both are deadpan sarcastic
+  // Deadpan opener ("Great." / "Fantastic.") followed by "Another ...", misfortune, or flat hyperbole
   for (let i = 0; i < sentences.length; i += 1) {
     if (deadpanOpeners[i] && i + 1 < sentences.length) {
       const nextWords = sentences[i + 1].lowerWords;
@@ -1095,10 +1131,22 @@ export function detectEntrySarcasm(
         nextWords[0] === 'another' ||
         nextJoined.includes(' of course ') ||
         flatHyperbole[i + 1] ||
-        hardFlags[i + 1]
+        hardFlags[i + 1] ||
+        sentenceHasMisfortune[i + 1]
       ) {
         sentenceFlags[i] = true;
         sentenceFlags[i + 1] = true;
+      }
+    }
+  }
+
+  // Cross-sentence Riloff incongruity: misfortune/friction paired with flat hyperbole ("Best day ever.") or deadpan opener ("Fantastic.")
+  const anyMisfortune = sentenceHasMisfortune.some(Boolean);
+  const anyDeadpanOrHyperbole = flatHyperbole.some(Boolean) || deadpanOpeners.some(Boolean);
+  if (anyMisfortune && anyDeadpanOrHyperbole && sentences.length <= 6) {
+    for (let i = 0; i < sentences.length; i += 1) {
+      if (flatHyperbole[i] || deadpanOpeners[i] || sentenceHasMisfortune[i]) {
+        sentenceFlags[i] = true;
       }
     }
   }

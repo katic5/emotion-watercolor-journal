@@ -683,11 +683,66 @@ export const IDIOM_LEXICON: readonly IdiomEntry[] = [
   { phrase: 'a waste', weights: { melancholy: 1.15, frustration: 0.55 }, arousalDelta: -0.06 },
   { phrase: 'waste of time', weights: { frustration: 1.35, melancholy: 0.55 }, arousalDelta: 0.04 },
 
-  // Frustration / workplace breakdown cues
+  // Frustration / workplace breakdown & everyday misfortune cues
   { phrase: 'went badly', weights: { frustration: 1.05, melancholy: 0.6 }, arousalDelta: 0.04 },
   { phrase: 'hands shook', weights: { anxiety: 1.35 }, arousalDelta: 0.14 },
   { phrase: 'could not make my case', weights: { frustration: 1.15, anxiety: 0.45 }, arousalDelta: 0.06, selfContainedNegation: true },
   { phrase: 'kept interrupting', weights: { frustration: 1.25 }, arousalDelta: 0.08 },
+  { phrase: 'missed my train', weights: { frustration: 1.25, melancholy: 0.45 }, arousalDelta: 0.08 },
+  { phrase: 'missed the train', weights: { frustration: 1.25, melancholy: 0.45 }, arousalDelta: 0.08 },
+  { phrase: 'missed my bus', weights: { frustration: 1.2, melancholy: 0.4 }, arousalDelta: 0.08 },
+  { phrase: 'missed the bus', weights: { frustration: 1.2, melancholy: 0.4 }, arousalDelta: 0.08 },
+  { phrase: 'missed my flight', weights: { frustration: 1.35, anxiety: 0.65 }, arousalDelta: 0.12 },
+  { phrase: 'spilled coffee', weights: { frustration: 1.15 }, arousalDelta: 0.06 },
+  { phrase: 'got rejected', weights: { melancholy: 1.45, frustration: 0.5 }, arousalDelta: -0.04 },
+  { phrase: 'rejected again', weights: { melancholy: 1.5, frustration: 0.65 }, arousalDelta: -0.02 },
+
+  // Bereavement & ritual-absence cues (show-don't-tell grief)
+  { phrase: 'put one back in the cupboard', weights: { melancholy: 1.65, nostalgia: 0.45 }, arousalDelta: -0.14 },
+  { phrase: 'put one back', weights: { melancholy: 1.25, nostalgia: 0.35 }, arousalDelta: -0.1 },
+  { phrase: 'set out two cups', weights: { melancholy: 1.05, nostalgia: 0.6 }, arousalDelta: -0.08 },
+  { phrase: 'two cups for tea', weights: { melancholy: 0.8, nostalgia: 0.55 }, arousalDelta: -0.06 },
+  { phrase: 'still reach for', weights: { melancholy: 1.15, nostalgia: 0.65 }, arousalDelta: -0.08 },
+  { phrase: 'forgot for a second', weights: { melancholy: 1.25, nostalgia: 0.5 }, arousalDelta: -0.08 },
+  { phrase: 'since dad died', weights: { melancholy: 1.9, nostalgia: 0.5 }, arousalDelta: -0.12 },
+  { phrase: 'since mom died', weights: { melancholy: 1.9, nostalgia: 0.5 }, arousalDelta: -0.12 },
+  { phrase: 'since mum died', weights: { melancholy: 1.9, nostalgia: 0.5 }, arousalDelta: -0.12 },
+  { phrase: 'since he died', weights: { melancholy: 1.85, nostalgia: 0.45 }, arousalDelta: -0.12 },
+  { phrase: 'since she died', weights: { melancholy: 1.85, nostalgia: 0.45 }, arousalDelta: -0.12 },
+
+  // Implicit quiet accomplishment & feeling seen / witness warmth (show-don't-tell pride & tenderness)
+  { phrase: 'finally played', weights: { joy: 1.25, hope: 0.45 }, arousalDelta: 0.04 },
+  { phrase: 'without stopping', weights: { joy: 1.0, hope: 0.45 }, arousalDelta: 0.04, selfContainedNegation: true },
+  { phrase: 'got through the whole', weights: { joy: 1.15, calm: 0.35 }, arousalDelta: 0.02 },
+  { phrase: 'finally managed to', weights: { joy: 1.2, calm: 0.4 }, arousalDelta: 0.02 },
+  { phrase: 'finished the whole', weights: { joy: 1.1, calm: 0.35 }, arousalDelta: 0.02 },
+  { phrase: 'ran the whole', weights: { joy: 1.2, excitement: 0.4 }, arousalDelta: 0.08 },
+  { phrase: 'from scratch', weights: { joy: 0.85, calm: 0.25 }, arousalDelta: 0.0 },
+  { phrase: 'was listening from', weights: { gratitude: 1.1, joy: 0.45 }, arousalDelta: -0.04 },
+  { phrase: 'listening from the', weights: { gratitude: 1.0, joy: 0.35 }, arousalDelta: -0.04 },
+  { phrase: 'she clapped', weights: { gratitude: 1.35, joy: 1.2 }, arousalDelta: 0.06 },
+  { phrase: 'he clapped', weights: { gratitude: 1.35, joy: 1.2 }, arousalDelta: 0.06 },
+  { phrase: 'they clapped', weights: { gratitude: 1.35, joy: 1.2 }, arousalDelta: 0.06 },
+  { phrase: 'waited up for me', weights: { gratitude: 1.35, calm: 0.35 }, arousalDelta: -0.06 },
+  { phrase: 'made me tea', weights: { gratitude: 1.25, calm: 0.45 }, arousalDelta: -0.06 },
+  { phrase: 'saved me a plate', weights: { gratitude: 1.35, joy: 0.4 }, arousalDelta: -0.04 },
+  { phrase: 'smiled across', weights: { gratitude: 1.05, joy: 0.9 }, arousalDelta: -0.02 },
+
+  // Romanized Hindi / Hinglish emotional & relational expressions
+  { phrase: 'dil halka ho gaya', weights: { calm: 1.75, joy: 0.55, gratitude: 0.45 }, arousalDelta: -0.14 },
+  { phrase: 'dil halka', weights: { calm: 1.55, joy: 0.45 }, arousalDelta: -0.12 },
+  { phrase: 'halka ho gaya', weights: { calm: 1.45, joy: 0.35 }, arousalDelta: -0.12 },
+  { phrase: 'halka laga', weights: { calm: 1.4, joy: 0.35 }, arousalDelta: -0.1 },
+  { phrase: 'sukoon mila', weights: { calm: 1.65, gratitude: 0.45 }, arousalDelta: -0.14 },
+  { phrase: 'maa ke saath', weights: { gratitude: 1.35, calm: 0.55 }, arousalDelta: -0.06 },
+  { phrase: 'chai pi', weights: { calm: 0.85, gratitude: 0.45 }, arousalDelta: -0.08 },
+  { phrase: 'achha laga', weights: { joy: 1.2, calm: 0.4 }, arousalDelta: -0.02 },
+  { phrase: 'accha laga', weights: { joy: 1.2, calm: 0.4 }, arousalDelta: -0.02 },
+  { phrase: 'bura laga', weights: { melancholy: 1.3 }, arousalDelta: -0.06 },
+  { phrase: 'dar laga', weights: { anxiety: 1.35 }, arousalDelta: 0.12 },
+  { phrase: 'yaad aayi', weights: { nostalgia: 1.4, melancholy: 0.5 }, arousalDelta: -0.06 },
+  { phrase: 'thak gaya', weights: { melancholy: 1.0 }, arousalDelta: -0.12 },
+  { phrase: 'thak gayi', weights: { melancholy: 1.0 }, arousalDelta: -0.12 },
 
   // Acute short distress & cry-for-help phrases (NEVER calm/peaceful)
   { phrase: 'fix me', weights: { melancholy: 1.55, anxiety: 0.85 }, arousalDelta: 0.08 },
@@ -917,6 +972,8 @@ export const WORD_LEXICON: Record<string, EmotionWeights> = {
   dancing: { joy: 1.05, excitement: 0.55 },
   singing: { joy: 0.85, calm: 0.25 },
   applauded: { joy: 1.0, excitement: 0.45, gratitude: 0.35 },
+  clapped: { gratitude: 1.1, joy: 1.05 },
+  beamed: { joy: 1.15, gratitude: 0.55 },
   applause: { joy: 0.95, excitement: 0.45 },
   triumph: { joy: 1.2, excitement: 0.7, hope: 0.35 },
   victory: { joy: 1.15, excitement: 0.7 },
@@ -1283,6 +1340,23 @@ export const WORD_LEXICON: Record<string, EmotionWeights> = {
   letdown: { melancholy: 1.45, frustration: 0.15 },
   unfulfilled: { melancholy: 1.2 },
   waste: { melancholy: 0.9, frustration: 0.65 },
+  died: { melancholy: 1.8 },
+  death: { melancholy: 1.55 },
+  grave: { melancholy: 1.45 },
+  cemetery: { melancholy: 1.4 },
+  memorial: { melancholy: 1.2, nostalgia: 0.55 },
+  widow: { melancholy: 1.5 },
+  deceased: { melancholy: 1.55 },
+  sukoon: { calm: 1.55, gratitude: 0.35 },
+  shanti: { calm: 1.45 },
+  khush: { joy: 1.35 },
+  khushi: { joy: 1.4 },
+  udaas: { melancholy: 1.35 },
+  akela: { melancholy: 1.3 },
+  gussa: { frustration: 1.45 },
+  pareshan: { anxiety: 1.3, frustration: 0.45 },
+  pyaar: { gratitude: 1.25, joy: 0.7 },
+  himmat: { hope: 1.25 },
   interrupting: { frustration: 0.85 },
   interrupted: { frustration: 0.75 },
   contradictory: { frustration: 0.7, anxiety: 0.35 },
@@ -1647,6 +1721,7 @@ export const INTENSIFIERS: Record<string, number> = {
   enormously: 1.42,
   tremendously: 1.45,
   unbelievably: 1.48,
+  bahut: 1.32,
 };
 
 export const DIMINISHERS: Record<string, number> = {
@@ -1680,6 +1755,7 @@ export const CONTRASTIVE_CONJUNCTIONS = new Set<string>([
   'nonetheless',
   'nevertheless',
   'still',
+  'phir',
 ]);
 
 export const COMMON_ACRONYMS = new Set<string>([
@@ -1740,8 +1816,8 @@ export const EMOTION_COPY_BANK: Record<EmotionId, EmotionCopyBank> = {
         explanation: 'You let yourself savor how your effort landed, carrying the warm satisfaction of seeing it come together.',
       },
       connection: {
-        headline: 'Shared laughter and warmth',
-        explanation: 'Easy company and genuine connection lit up the room, leaving a bright glow long after.',
+        headline: 'Warmth in shared company',
+        explanation: 'Being connected with someone you care about brought genuine brightness into the moment.',
       },
       breakthrough: {
         headline: 'Bright breakthrough',
@@ -1772,8 +1848,8 @@ export const EMOTION_COPY_BANK: Record<EmotionId, EmotionCopyBank> = {
         explanation: 'Long-awaited news set everything humming, filling the day with vibrant energy for the chapter ahead.',
       },
       connection: {
-        headline: 'Shared exhilaration',
-        explanation: 'The thrill feels even brighter because you could not wait to share it with the people around you.',
+        headline: 'Bright joy for someone close',
+        explanation: 'There is vivid excitement here around good news touching someone you care about.',
       },
       nature: {
         headline: 'Vivid aliveness',
@@ -1908,8 +1984,8 @@ export const EMOTION_COPY_BANK: Record<EmotionId, EmotionCopyBank> = {
         explanation: 'Today felt like it emptied your reserves, leaving a quiet weariness that makes everything feel heavier.',
       },
       connection: {
-        headline: 'Quiet loneliness',
-        explanation: 'Your words carry the tender hollowness of missing warmth or feeling a little too far from company.',
+        headline: 'Ache of parting or distance',
+        explanation: 'Feeling distance or parting from someone close carries an honest, tender weight.',
       },
       rest: {
         headline: 'Quiet, low-key weight',

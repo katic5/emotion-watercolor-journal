@@ -1,4 +1,9 @@
-import type { ArtistCorrection, EmotionAnalysis, EmotionId } from '../emotion/types';
+import type {
+  ArtistCorrection,
+  EmotionAnalysis,
+  EmotionId,
+  ExperientialState,
+} from '../emotion/types';
 import { analyzeJournal } from '../emotion/analyzer';
 
 export interface JournalEntry {
@@ -10,7 +15,14 @@ export interface JournalEntry {
   textureSeedOffset: number;
   customTitle?: string;
   correction?: ArtistCorrection;
+  reflectionAnswer?: string;
+  reflectionLayered?: boolean;
   analysis: EmotionAnalysis;
+}
+
+export interface AiListeningSettings {
+  enabled: boolean;
+  apiKey: string;
 }
 
 interface BackupEnvelope {
@@ -22,6 +34,7 @@ interface BackupEnvelope {
 
 const STORAGE_KEY = 'emotion-journal.entries.v1';
 const DRAFT_STORAGE_KEY = 'emotion-journal:draft-v1';
+const AI_SETTINGS_STORAGE_KEY = 'emotion-journal:ai-settings-v1';
 const MAX_ENTRIES = 240;
 
 const VALID_EMOTIONS: ReadonlySet<EmotionId> = new Set([
@@ -35,6 +48,31 @@ const VALID_EMOTIONS: ReadonlySet<EmotionId> = new Set([
   'anxiety',
   'frustration',
   'wonder',
+]);
+
+const VALID_STATES: ReadonlySet<ExperientialState> = new Set([
+  'anger',
+  'shame',
+  'guilt',
+  'pride',
+  'loneliness',
+  'boredom',
+  'relief',
+  'tenderness',
+  'disappointment',
+  'envy',
+  'exasperation',
+  'contentment',
+  'fatigue',
+  'ambivalence',
+  'grief',
+  'anticipation',
+  'intimacy',
+  'focus',
+  'overwhelm',
+  'awe',
+  'tension',
+  'stillness',
 ]);
 
 const VALID_TONE_SHIFTS: ReadonlySet<NonNullable<ArtistCorrection['toneShift']>> = new Set([
@@ -66,7 +104,24 @@ function sanitizeCorrection(value: unknown): ArtistCorrection | undefined {
   if (typeof candidate.emphasizedQuote === 'string' && candidate.emphasizedQuote.trim().length > 0) {
     correction.emphasizedQuote = candidate.emphasizedQuote.trim();
   }
-  return correction.toneShift || correction.emphasizedQuote ? correction : undefined;
+  if (
+    typeof candidate.emphasizedFeeling === 'string' &&
+    VALID_STATES.has(candidate.emphasizedFeeling as ExperientialState)
+  ) {
+    correction.emphasizedFeeling = candidate.emphasizedFeeling as ExperientialState;
+  }
+  if (
+    typeof candidate.clarificationNote === 'string' &&
+    candidate.clarificationNote.trim().length > 0
+  ) {
+    correction.clarificationNote = candidate.clarificationNote.trim();
+  }
+  return correction.toneShift ||
+    correction.emphasizedQuote ||
+    correction.emphasizedFeeling ||
+    correction.clarificationNote
+    ? correction
+    : undefined;
 }
 
 function hasV3Fields(candidate: Partial<EmotionAnalysis>): boolean {
@@ -149,6 +204,11 @@ function normalizeEntry(value: unknown): JournalEntry | null {
     typeof candidate.customTitle === 'string' && candidate.customTitle.trim().length > 0
       ? candidate.customTitle.trim()
       : undefined;
+  const reflectionAnswer =
+    typeof candidate.reflectionAnswer === 'string' && candidate.reflectionAnswer.trim().length > 0
+      ? candidate.reflectionAnswer.trim()
+      : undefined;
+  const reflectionLayered = Boolean(candidate.reflectionLayered && reflectionAnswer);
 
   let analysis: EmotionAnalysis;
   if (isValidBaseAnalysis(candidate.analysis) && hasV3Fields(candidate.analysis)) {
@@ -167,6 +227,8 @@ function normalizeEntry(value: unknown): JournalEntry | null {
     textureSeedOffset,
     ...(customTitle ? { customTitle } : {}),
     ...(correction ? { correction } : {}),
+    ...(reflectionAnswer ? { reflectionAnswer } : {}),
+    ...(reflectionLayered ? { reflectionLayered: true } : {}),
     analysis,
   };
 }
@@ -207,6 +269,8 @@ export interface SaveEntryOptions {
   textureSeedOffset?: number;
   customTitle?: string;
   correction?: ArtistCorrection;
+  reflectionAnswer?: string;
+  reflectionLayered?: boolean;
   existingId?: string | null;
 }
 
@@ -221,6 +285,8 @@ export function saveJournalEntry(
   const textureSeedOffset = Math.max(0, Math.floor(options.textureSeedOffset ?? 0));
   const customTitle = options.customTitle?.trim() || undefined;
   const correction = sanitizeCorrection(options.correction);
+  const reflectionAnswer = options.reflectionAnswer?.trim() || undefined;
+  const reflectionLayered = Boolean(options.reflectionLayered && reflectionAnswer);
 
   let existingIndex = -1;
   if (options.existingId) {
@@ -244,6 +310,8 @@ export function saveJournalEntry(
       textureSeedOffset,
       ...(customTitle ? { customTitle } : {}),
       ...(correction ? { correction } : {}),
+      ...(reflectionAnswer ? { reflectionAnswer } : {}),
+      ...(reflectionLayered ? { reflectionLayered: true } : {}),
       analysis,
     };
     updated = [
@@ -261,6 +329,8 @@ export function saveJournalEntry(
       textureSeedOffset,
       ...(customTitle ? { customTitle } : {}),
       ...(correction ? { correction } : {}),
+      ...(reflectionAnswer ? { reflectionAnswer } : {}),
+      ...(reflectionLayered ? { reflectionLayered: true } : {}),
       analysis,
     };
     updated = [entry, ...existing];
@@ -318,6 +388,40 @@ export function updateEntryTextureSeed(
   return updated;
 }
 
+export function updateEntryReflection(
+  id: string,
+  reflectionAnswer: string | undefined,
+  reflectionLayered: boolean,
+  updatedAnalysis?: EmotionAnalysis,
+): JournalEntry[] {
+  const existing = loadEntries();
+  const cleaned = reflectionAnswer?.trim() || undefined;
+  const now = new Date().toISOString();
+  const updated = existing.map((item) => {
+    if (item.id !== id) {
+      return item;
+    }
+    const next: JournalEntry = {
+      ...item,
+      updatedAt: now,
+      analysis: updatedAnalysis ?? item.analysis,
+    };
+    if (cleaned) {
+      next.reflectionAnswer = cleaned;
+    } else {
+      delete next.reflectionAnswer;
+    }
+    if (cleaned && reflectionLayered) {
+      next.reflectionLayered = true;
+    } else {
+      delete next.reflectionLayered;
+    }
+    return next;
+  });
+  writeEntries(updated);
+  return updated;
+}
+
 export function loadDraft(): string {
   try {
     return window.localStorage.getItem(DRAFT_STORAGE_KEY) ?? '';
@@ -346,6 +450,51 @@ export function clearDraft(): void {
   }
 }
 
+export function loadAiSettings(): AiListeningSettings {
+  try {
+    const raw = window.localStorage.getItem(AI_SETTINGS_STORAGE_KEY);
+    if (!raw) {
+      return { enabled: false, apiKey: '' };
+    }
+    const parsed = JSON.parse(raw) as Partial<AiListeningSettings> | null;
+    if (!parsed || typeof parsed !== 'object') {
+      return { enabled: false, apiKey: '' };
+    }
+    const apiKey = typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '';
+    const enabled = Boolean(parsed.enabled && apiKey.length > 0);
+    return { enabled, apiKey };
+  } catch {
+    return { enabled: false, apiKey: '' };
+  }
+}
+
+export function saveAiSettings(settings: AiListeningSettings): AiListeningSettings {
+  const apiKey = settings.apiKey.trim();
+  const normalized: AiListeningSettings = {
+    enabled: Boolean(settings.enabled && apiKey.length > 0),
+    apiKey,
+  };
+  try {
+    if (!normalized.enabled && !normalized.apiKey) {
+      window.localStorage.removeItem(AI_SETTINGS_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(AI_SETTINGS_STORAGE_KEY, JSON.stringify(normalized));
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
+  return normalized;
+}
+
+export function clearAiApiKey(): AiListeningSettings {
+  try {
+    window.localStorage.removeItem(AI_SETTINGS_STORAGE_KEY);
+  } catch {
+    // Ignore storage cleanup errors.
+  }
+  return { enabled: false, apiKey: '' };
+}
+
 export function removeJournalEntry(id: string): JournalEntry[] {
   const existing = loadEntries();
   const updated = existing.filter((item) => item.id !== id);
@@ -356,7 +505,7 @@ export function removeJournalEntry(id: string): JournalEntry[] {
 export function exportEntriesBackupJson(): string {
   const payload: BackupEnvelope = {
     app: 'emotion-watercolor-journal',
-    version: 3,
+    version: 6,
     exportedAt: new Date().toISOString(),
     entries: loadEntries(),
   };

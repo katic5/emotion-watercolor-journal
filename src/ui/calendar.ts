@@ -1,4 +1,5 @@
-import { paintEmotion } from '../painter/index';
+import type { EmotionAnalysis } from '../emotion/types';
+import { getEmotionSwatchColor, paintEmotion } from '../painter/index';
 import type { JournalEntry } from './storage';
 
 export interface CalendarViewOptions {
@@ -7,7 +8,10 @@ export interface CalendarViewOptions {
   activeEntryId: string | null;
   year: number;
   month: number; // 0..11
+  selectedDateKey: string | null;
+  formatFeelingLabel: (analysis: EmotionAnalysis) => string;
   onMonthChange: (year: number, month: number) => void;
+  onSelectDateKey: (dateKey: string | null) => void;
   onSelectEntry: (entry: JournalEntry) => void;
 }
 
@@ -35,6 +39,28 @@ function formatDayAriaDate(year: number, month: number, day: number): string {
   }).format(new Date(year, month, day));
 }
 
+function formatTrayDateHeading(dateKey: string): string {
+  const parts = dateKey.split('-').map((n) => Number(n));
+  if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) {
+    return dateKey;
+  }
+  return new Intl.DateTimeFormat(undefined, {
+    day: 'numeric',
+    month: 'long',
+  }).format(new Date(parts[0], parts[1] - 1, parts[2]));
+}
+
+function formatEntryTime(isoString: string): string {
+  const parsed = new Date(isoString);
+  if (Number.isNaN(parsed.getTime())) {
+    return '';
+  }
+  return new Intl.DateTimeFormat(undefined, {
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(parsed);
+}
+
 function buildArrowIcon(direction: 'prev' | 'next'): SVGSVGElement {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
@@ -56,7 +82,18 @@ function buildArrowIcon(direction: 'prev' | 'next'): SVGSVGElement {
 }
 
 export function renderMonthCalendar(options: CalendarViewOptions): void {
-  const { container, entries, activeEntryId, year, month, onMonthChange, onSelectEntry } = options;
+  const {
+    container,
+    entries,
+    activeEntryId,
+    year,
+    month,
+    selectedDateKey,
+    formatFeelingLabel,
+    onMonthChange,
+    onSelectDateKey,
+    onSelectEntry,
+  } = options;
   container.replaceChildren();
 
   const entriesByDate = new Map<string, JournalEntry[]>();
@@ -150,19 +187,38 @@ export function renderMonthCalendar(options: CalendarViewOptions): void {
 
     if (primaryEntry) {
       cell.classList.add('has-painting');
-      if (dayEntries.some((item) => item.id === activeEntryId)) {
+      const isSelectedMulti = selectedDateKey === key && dayEntries.length >= 2;
+      if (isSelectedMulti || dayEntries.some((item) => item.id === activeEntryId)) {
         cell.classList.add('is-active');
+      }
+      if (isSelectedMulti) {
+        cell.classList.add('is-selected-day');
       }
 
       const displayTitle = primaryEntry.customTitle || primaryEntry.analysis.title;
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'calendar-day-btn';
-      btn.setAttribute(
-        'aria-label',
-        `Open ${formatDayAriaDate(year, month, day)}: ${displayTitle}`,
-      );
-      btn.addEventListener('click', () => onSelectEntry(primaryEntry));
+      btn.dataset.dateKey = key;
+      if (dayEntries.length >= 2) {
+        btn.setAttribute('aria-expanded', isSelectedMulti ? 'true' : 'false');
+        btn.setAttribute(
+          'aria-label',
+          `View ${dayEntries.length} paintings from ${formatDayAriaDate(year, month, day)}`,
+        );
+        btn.addEventListener('click', () => {
+          onSelectDateKey(selectedDateKey === key ? null : key);
+        });
+      } else {
+        btn.setAttribute(
+          'aria-label',
+          `Open ${formatDayAriaDate(year, month, day)}: ${displayTitle}`,
+        );
+        btn.addEventListener('click', () => {
+          onSelectDateKey(null);
+          onSelectEntry(primaryEntry);
+        });
+      }
 
       const miniCanvas = document.createElement('canvas');
       miniCanvas.className = 'calendar-thumb';
@@ -193,6 +249,111 @@ export function renderMonthCalendar(options: CalendarViewOptions): void {
     }
 
     grid.appendChild(cell);
+  }
+
+  // Inline Multi-Entry Day Gallery Tray when a date with 2+ paintings is selected
+  const selectedEntries = selectedDateKey ? entriesByDate.get(selectedDateKey) ?? [] : [];
+  if (selectedDateKey && selectedEntries.length >= 2) {
+    const tray = document.createElement('div');
+    tray.className = 'calendar-day-tray';
+    tray.id = 'calendar-day-tray';
+    tray.setAttribute('role', 'region');
+    tray.setAttribute(
+      'aria-label',
+      `Paintings from ${formatTrayDateHeading(selectedDateKey)}`,
+    );
+
+    const trayHeader = document.createElement('div');
+    trayHeader.className = 'calendar-tray-header';
+    tray.appendChild(trayHeader);
+
+    const trayTitle = document.createElement('p');
+    trayTitle.className = 'calendar-tray-title';
+    trayTitle.textContent = `${formatTrayDateHeading(selectedDateKey)} \u00B7 ${selectedEntries.length} paintings`;
+    trayHeader.appendChild(trayTitle);
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.id = 'calendar-tray-close';
+    closeBtn.className = 'quiet-action calendar-tray-close';
+    closeBtn.textContent = 'Close';
+    closeBtn.addEventListener('click', () => onSelectDateKey(null));
+    trayHeader.appendChild(closeBtn);
+
+    const trayList = document.createElement('ul');
+    trayList.className = 'calendar-tray-grid';
+    trayList.setAttribute('role', 'list');
+    tray.appendChild(trayList);
+
+    for (const entry of selectedEntries) {
+      const li = document.createElement('li');
+      li.className = 'calendar-tray-item';
+
+      const cardBtn = document.createElement('button');
+      cardBtn.type = 'button';
+      cardBtn.className = 'calendar-tray-card';
+      if (entry.id === activeEntryId) {
+        cardBtn.classList.add('is-active');
+      }
+      const displayTitle = entry.customTitle || entry.analysis.title;
+      cardBtn.setAttribute('aria-label', `Open ${displayTitle}`);
+      cardBtn.addEventListener('click', () => onSelectEntry(entry));
+
+      const cardCanvas = document.createElement('canvas');
+      cardCanvas.className = 'calendar-tray-thumb';
+      cardCanvas.width = 240;
+      cardCanvas.height = 180;
+      cardCanvas.setAttribute('aria-hidden', 'true');
+      cardBtn.appendChild(cardCanvas);
+
+      const cardMeta = document.createElement('span');
+      cardMeta.className = 'calendar-tray-meta';
+
+      const metaTop = document.createElement('span');
+      metaTop.className = 'calendar-tray-meta-top';
+
+      const timeSpan = document.createElement('span');
+      timeSpan.className = 'calendar-tray-time';
+      timeSpan.textContent = formatEntryTime(entry.createdAt);
+      metaTop.appendChild(timeSpan);
+
+      const primaryScore = entry.analysis.emotions[0];
+      if (primaryScore) {
+        const feelingSpan = document.createElement('span');
+        feelingSpan.className = 'calendar-tray-feeling';
+
+        const dot = document.createElement('span');
+        dot.className = 'pigment-dot';
+        dot.setAttribute('aria-hidden', 'true');
+        dot.style.backgroundColor = getEmotionSwatchColor(primaryScore.id);
+        feelingSpan.appendChild(dot);
+
+        const textSpan = document.createElement('span');
+        textSpan.textContent = formatFeelingLabel(entry.analysis);
+        feelingSpan.appendChild(textSpan);
+
+        metaTop.appendChild(feelingSpan);
+      }
+      cardMeta.appendChild(metaTop);
+
+      const titleSpan = document.createElement('span');
+      titleSpan.className = 'calendar-tray-entry-title';
+      titleSpan.textContent = displayTitle;
+      cardMeta.appendChild(titleSpan);
+
+      const snippetSpan = document.createElement('span');
+      snippetSpan.className = 'calendar-tray-snippet';
+      snippetSpan.textContent = entry.text;
+      cardMeta.appendChild(snippetSpan);
+
+      cardBtn.appendChild(cardMeta);
+      li.appendChild(cardBtn);
+      trayList.appendChild(li);
+
+      canvasesToPaint.push({ canvas: cardCanvas, entry });
+    }
+
+    container.appendChild(tray);
   }
 
   for (const { canvas, entry } of canvasesToPaint) {
