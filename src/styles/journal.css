@@ -45,7 +45,8 @@
 
   /* Measure */
   --col-journal: 680px;
-  --col-gallery: 720px;
+  --col-exhibit: 1120px;
+  --col-gallery: 820px;
 }
 
 *,
@@ -85,7 +86,7 @@ body::before {
   background-size: 180px 180px;
 }
 
-/* Ambient emotion watercolor halo in upper page corners */
+/* Ambient emotion watercolor halo anchored cleanly to top page corners */
 .ambient-wash {
   position: absolute;
   inset-block-start: 0;
@@ -143,8 +144,8 @@ body::before {
   position: relative;
   z-index: 1;
   width: 100%;
-  padding-inline: clamp(1.25rem, 5vw, 2.5rem);
-  padding-block: clamp(2.5rem, 6.5vh, 4.75rem) clamp(4rem, 9vh, 6.5rem);
+  padding-inline: clamp(1.25rem, 4.5vw, 2.75rem);
+  padding-block: clamp(2.25rem, 5.5vh, 4.25rem) clamp(4rem, 9vh, 6.5rem);
 }
 
 .journal-column {
@@ -153,13 +154,19 @@ body::before {
   margin-inline: auto;
 }
 
+@media (min-width: 960px) {
+  .journal-column.is-immersive {
+    max-width: var(--col-exhibit);
+  }
+}
+
 /* Opening dateline, greeting, and prompt */
 .journal-header {
   margin-block-end: 1.65rem;
 }
 
 .journal-column.is-immersive .journal-header {
-  margin-block-end: 1.1rem;
+  margin-block-end: 1rem;
 }
 
 .journal-date {
@@ -183,6 +190,12 @@ body::before {
   margin: 0;
 }
 
+@media (min-width: 960px) {
+  .journal-column.is-immersive .journal-greeting {
+    font-size: clamp(2.15rem, 3.4vw, 2.75rem);
+  }
+}
+
 .journal-prompt {
   font-family: var(--font-serif);
   font-weight: 400;
@@ -203,9 +216,9 @@ body::before {
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
-  padding-block: 0.5rem;
+  padding-block: 0.45rem;
   padding-inline: 0.9rem;
-  margin-block-end: 1rem;
+  margin-block-end: 1.25rem;
   background-color: var(--bg-subtle);
   border-radius: 6px;
   border-block-end: 1px solid var(--hairline);
@@ -236,6 +249,11 @@ body::before {
 /* Lined notebook form */
 .journal-form {
   margin: 0;
+  max-width: var(--col-journal);
+}
+
+.journal-column.is-immersive .journal-form {
+  margin-block-end: 1.75rem;
 }
 
 .journal-form[hidden] {
@@ -456,7 +474,8 @@ body::before {
   text-decoration-thickness: 1px;
   transition:
     color var(--duration-fast) var(--ease-out),
-    text-decoration-color var(--duration-fast) var(--ease-out);
+    text-decoration-color var(--duration-fast) var(--ease-out),
+    opacity var(--duration-fast) var(--ease-out);
 }
 
 .quiet-action:hover {
@@ -469,16 +488,55 @@ body::before {
   text-decoration-color: rgba(76, 64, 92, 0.65);
 }
 
-/* Framed watercolor paper canvas */
+/* Exhibit Stage: stacked in writing view & mobile; 2-column gallery exhibit on desktop >= 960px */
 .painting-stage {
   margin-block: 1.75rem 0;
   margin-inline: 0;
 }
 
 .journal-column.is-immersive .painting-stage {
-  margin-block-start: 1.1rem;
+  margin-block-start: 0.5rem;
 }
 
+.exhibit-grid {
+  display: block;
+}
+
+.artwork-pane {
+  min-width: 0;
+}
+
+@media (min-width: 960px) {
+  .journal-column.is-immersive .exhibit-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.32fr) minmax(350px, 1fr);
+    gap: 2.5rem;
+    align-items: start;
+  }
+
+  .journal-column.is-immersive .artwork-pane {
+    position: sticky;
+    top: 1.5rem;
+  }
+
+  .journal-column.is-immersive .placard {
+    margin-block-start: 0;
+  }
+
+  .journal-column.is-immersive .heard-label {
+    margin-block: 1.15rem 0.5rem;
+  }
+
+  .journal-column.is-immersive .heard-list {
+    gap: 0.3rem;
+  }
+
+  .journal-column.is-immersive .heard-trigger {
+    padding-block: 0.5rem;
+  }
+}
+
+/* Framed watercolor paper canvas */
 .canvas-frame {
   position: relative;
   width: 100%;
@@ -498,70 +556,256 @@ body::before {
   height: 100%;
 }
 
-/* Synced animation whisper caption & subtle tap hint */
+/* Discoverable canvas hotspot pins (HTML overlay only; never exported to PNG) */
+.canvas-pins {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.canvas-pins[hidden] {
+  display: none;
+}
+
+.canvas-pin {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+  cursor: pointer;
+  opacity: 0.92;
+  transition: opacity var(--duration-base) var(--ease-out);
+}
+
+.canvas-pin-ring {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background-color: rgba(248, 244, 236, 0.88);
+  border: 1.5px solid var(--pin-color, var(--accent-plum));
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  box-shadow: 0 2px 8px rgba(41, 36, 33, 0.14);
+  transition:
+    background-color var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out),
+    transform var(--duration-fast) var(--ease-out),
+    box-shadow var(--duration-fast) var(--ease-out);
+}
+
+.canvas-pin.is-active .canvas-pin-ring,
+.canvas-pin.is-pinned .canvas-pin-ring {
+  background-color: var(--ink-primary);
+  border-width: 2.5px;
+  border-color: var(--pin-color, var(--accent-plum));
+  color: #faf7f2;
+  box-shadow:
+    0 0 0 2.5px rgba(248, 244, 236, 0.92),
+    0 4px 12px rgba(41, 36, 33, 0.24);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .canvas-pin:hover .canvas-pin-ring,
+  .canvas-pin.is-active .canvas-pin-ring {
+    transform: scale(1.08);
+  }
+}
+
+.canvas-frame.is-painting .canvas-pin {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Desktop fine-pointer: pins stay completely unobstructed at rest, reveal gently on canvas hover */
+@media (min-width: 960px) and (hover: hover) {
+  .canvas-pin {
+    opacity: 0;
+  }
+
+  .canvas-frame:hover .canvas-pin,
+  .canvas-frame:focus-within .canvas-pin,
+  .canvas-frame.has-pin-selection .canvas-pin {
+    opacity: 0.72;
+  }
+
+  .canvas-frame:hover .canvas-pin.is-active,
+  .canvas-frame.has-pin-selection .canvas-pin.is-pinned,
+  .canvas-pin:focus-visible {
+    opacity: 1;
+  }
+
+  .canvas-frame.is-painting:hover .canvas-pin {
+    opacity: 0;
+  }
+}
+
+/* Fixed-height caption/status line beneath canvas (0px vertical jump) */
+.canvas-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-height: 2.4rem;
+  margin-block-start: 0.55rem;
+}
+
+.canvas-status-row[hidden] {
+  display: none;
+}
+
 .canvas-caption {
   font-family: var(--font-serif);
   font-style: italic;
   font-size: var(--text-sm);
   line-height: 1.45;
   color: var(--ink-muted);
-  margin-block: 0.75rem 0;
-  min-height: 1.35rem;
-  transition:
-    opacity var(--duration-base) var(--ease-out),
-    color var(--duration-base) var(--ease-out);
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color var(--duration-base) var(--ease-out);
 }
 
 .canvas-caption.is-live-quote {
   color: var(--ink-secondary);
 }
 
-.canvas-caption[hidden] {
+.canvas-clear-btn {
+  flex-shrink: 0;
+  min-height: 36px;
+  padding-block: 0.25rem;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  color: var(--accent-plum);
+}
+
+.canvas-clear-btn.is-visible {
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* Mobile Museum-Guide Explorer (hidden on desktop >= 960px where WHAT I HEARD sits beside canvas) */
+.mobile-guide {
+  margin-block-start: 0.75rem;
+}
+
+.mobile-guide[hidden] {
   display: none;
 }
 
-/* Explorable painting region inspector */
-.region-inspector {
+@media (min-width: 960px) {
+  .mobile-guide {
+    display: none;
+  }
+}
+
+@media (max-width: 959px) {
+  .canvas-status-row {
+    display: none;
+  }
+
+  .canvas-frame.is-painting + .canvas-status-row {
+    display: flex;
+  }
+}
+
+.guide-tabs {
+  display: flex;
+  align-items: stretch;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background-color: rgba(248, 244, 236, 0.72);
+}
+
+.guide-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.guide-tab {
+  position: relative;
+  flex: 1 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  min-height: 44px;
+  padding-block: 0.45rem;
+  padding-inline: 0.55rem;
+  border: 0;
+  background: transparent;
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out);
+}
+
+.guide-tab + .guide-tab {
+  border-inline-start: 1px solid var(--hairline);
+}
+
+.guide-tab:hover {
+  color: var(--ink-primary);
+}
+
+.guide-tab[aria-selected='true'] {
+  background-color: #faf7f0;
+  color: var(--ink-primary);
+}
+
+.guide-tab[aria-selected='true']::after {
+  content: '';
+  position: absolute;
+  inset-inline: 0.5rem;
+  inset-block-end: 0;
+  border-block-end: 2px solid var(--accent-plum);
+}
+
+.mobile-guide-card {
   margin-block-start: 0.85rem;
   padding-block: 0.9rem;
-  padding-inline: 1.1rem;
+  padding-inline: 1rem;
   background-color: rgba(248, 244, 236, 0.84);
   border-inline-start: 2px solid var(--accent-plum);
-  border-radius: 0 4px 4px 0;
+  border-radius: 0 6px 6px 0;
 }
 
-.region-inspector[hidden] {
+.mobile-guide-card[hidden] {
   display: none;
 }
 
-.inspector-quote {
-  font-family: var(--font-serif);
-  font-style: italic;
-  font-size: var(--text-body);
-  line-height: 1.45;
-  color: var(--ink-primary);
-  margin: 0;
-}
-
-.inspector-rationale {
-  font-family: var(--font-serif);
-  font-size: var(--text-body);
-  line-height: 1.5;
-  color: var(--ink-secondary);
-  margin-block: 0.35rem 0;
-  max-width: 58ch;
-}
-
-.inspector-footer {
+.mobile-guide-top {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem 1rem;
-  margin-block-start: 0.55rem;
+  gap: 0.75rem;
+  margin-block-end: 0.35rem;
 }
 
-.inspector-pigment {
+.mobile-guide-pigment {
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;
@@ -570,14 +814,72 @@ body::before {
   color: var(--ink-muted);
 }
 
-.inspector-clear-btn {
-  min-height: 36px;
+.mobile-guide-step {
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-muted);
+}
+
+.mobile-guide-headline {
+  font-family: var(--font-serif);
+  font-size: var(--text-body);
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--ink-primary);
+  margin: 0;
+}
+
+.mobile-guide-quote {
+  font-family: var(--font-serif);
+  font-style: italic;
+  font-size: var(--text-body);
+  line-height: 1.45;
+  color: var(--ink-primary);
+  margin-block: 0.3rem 0;
+}
+
+.mobile-guide-quote[hidden] {
+  display: none;
+}
+
+.mobile-guide-rationale {
+  font-family: var(--font-serif);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  margin-block: 0.35rem 0;
+}
+
+.mobile-guide-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-block-start: 0.55rem;
+  padding-block-start: 0.45rem;
+  border-block-start: 1px solid var(--hairline);
+}
+
+.mobile-guide-steps {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+.mobile-guide-btn {
+  min-height: 40px;
   padding-block: 0.25rem;
 }
 
-/* Below-the-painting reflection & "WHAT I HEARD" breakdown */
+.mobile-guide-btn[hidden] {
+  display: none;
+}
+
+/* Museum Placard (right side on desktop >= 960px, stacked below on mobile) */
 .placard {
   margin-block-start: 1.5rem;
+  min-width: 0;
 }
 
 .placard[hidden] {
@@ -688,10 +990,10 @@ body::before {
   font-style: italic;
   font-weight: 400;
   font-size: var(--text-body);
-  line-height: 1.55;
+  line-height: 1.52;
   color: var(--ink-secondary);
   margin-block: 0.45rem 0;
-  max-width: 60ch;
+  max-width: 58ch;
 }
 
 .heard-label {
@@ -701,16 +1003,17 @@ body::before {
   letter-spacing: 0.09em;
   text-transform: uppercase;
   color: var(--ink-muted);
-  margin-block: 1.85rem 0.9rem;
+  margin-block: 1.5rem 0.75rem;
 }
 
+/* Permanently mounted WHAT I HEARD list (pure opacity/color transitions, 0px layout shift) */
 .heard-list {
   list-style: none;
   margin: 0;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 0.65rem;
+  gap: 0.55rem;
 }
 
 .heard-item {
@@ -721,25 +1024,36 @@ body::before {
   width: 100%;
   display: grid;
   grid-template-columns: 44px minmax(0, 1fr);
-  gap: 1.1rem;
+  gap: 0.95rem;
   align-items: start;
   padding-block: 0.65rem;
-  padding-inline: 0.7rem;
-  margin-inline: -0.7rem;
+  padding-inline: 0.7rem 0.75rem;
+  margin-inline: -0.75rem;
   border: 0;
-  border-radius: 6px;
-  background: transparent;
+  border-inline-start: 3px solid transparent;
+  border-radius: 0 6px 6px 0;
+  background-color: transparent;
   text-align: start;
   cursor: pointer;
-  transition: background-color var(--duration-fast) var(--ease-out);
+  opacity: 1;
+  transition:
+    opacity var(--duration-base) var(--ease-out),
+    background-color var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out);
 }
 
 .heard-trigger:hover {
   background-color: var(--bg-subtle);
 }
 
-.heard-trigger.is-spotlighted {
-  background-color: rgba(76, 64, 92, 0.085);
+.heard-list.has-spotlight .heard-trigger {
+  opacity: 0.42;
+}
+
+.heard-list.has-spotlight .heard-trigger.is-spotlighted {
+  opacity: 1;
+  background-color: rgba(248, 244, 236, 0.82);
+  border-inline-start-color: var(--row-pigment, var(--accent-plum));
 }
 
 .heard-swatch {
@@ -759,7 +1073,7 @@ body::before {
   font-family: var(--font-serif);
   font-size: var(--text-body);
   font-weight: 600;
-  line-height: 1.35;
+  line-height: 1.32;
   color: var(--ink-primary);
 }
 
@@ -767,10 +1081,10 @@ body::before {
   font-family: var(--font-serif);
   font-size: var(--text-body);
   font-weight: 400;
-  line-height: 1.52;
+  line-height: 1.48;
   color: var(--ink-secondary);
   margin-block-start: 0.15rem;
-  max-width: 58ch;
+  max-width: 56ch;
 }
 
 .heard-quote {
@@ -778,10 +1092,41 @@ body::before {
   font-style: italic;
   font-weight: 400;
   font-size: var(--text-sm);
-  line-height: 1.5;
+  line-height: 1.45;
+  color: var(--ink-muted);
+  margin-block-start: 0.28rem;
+  max-width: 54ch;
+}
+
+.heard-rationale {
+  font-family: var(--font-serif);
+  font-size: var(--text-sm);
+  line-height: 1.45;
   color: var(--ink-muted);
   margin-block-start: 0.3rem;
-  max-width: 56ch;
+  max-width: 54ch;
+  transition: color var(--duration-fast) var(--ease-out);
+}
+
+.heard-trigger.is-spotlighted .heard-rationale {
+  color: var(--ink-secondary);
+}
+
+.heard-pigment-name {
+  font-family: var(--font-sans);
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+/* Unified exhibit footer below the 2-column stage */
+.exhibit-footer {
+  margin-block-start: 2rem;
+  padding-block-start: 1.4rem;
+  border-block-start: 1px solid var(--hairline);
+}
+
+.exhibit-footer[hidden] {
+  display: none;
 }
 
 /* Quiet contemplative reflective question */
@@ -791,10 +1136,10 @@ body::before {
   font-size: var(--text-body);
   line-height: 1.55;
   color: var(--ink-secondary);
-  margin-block: 1.65rem 0;
+  margin-block: 0 1.4rem;
   padding-inline-start: 0.95rem;
   border-inline-start: 2px solid rgba(76, 64, 92, 0.28);
-  max-width: 58ch;
+  max-width: 60ch;
 }
 
 .reflective-question[hidden] {
@@ -803,9 +1148,7 @@ body::before {
 
 /* Gentle artist correction section */
 .correction-section {
-  margin-block-start: 1.65rem;
-  padding-block-start: 1.15rem;
-  border-block-start: 1px solid var(--hairline);
+  margin: 0;
 }
 
 .correction-row {
@@ -860,6 +1203,7 @@ body::before {
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
+  max-width: 64ch;
 }
 
 .sentence-picker[hidden] {
@@ -905,7 +1249,7 @@ body::before {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.65rem 1.35rem;
-  margin-block-start: 1.9rem;
+  margin-block-start: 1.5rem;
 }
 
 .placard-secondary-actions {
@@ -1368,7 +1712,8 @@ body::before {
   .plum-button,
   .quiet-action,
   .gallery-remove,
-  .segmented-tab {
+  .segmented-tab,
+  .guide-tab {
     min-height: 48px;
   }
 
@@ -1378,7 +1723,7 @@ body::before {
   }
 }
 
-/* Mobile polish (390px and down) */
+/* Mobile polish (640px and down) */
 @media (max-width: 640px) {
   .journal-shell {
     padding-block: 2rem 3.5rem;
@@ -1404,8 +1749,8 @@ body::before {
   .heard-trigger {
     grid-template-columns: 38px minmax(0, 1fr);
     gap: 0.85rem;
-    padding-inline: 0.45rem;
-    margin-inline: -0.45rem;
+    padding-inline: 0.5rem 0.55rem;
+    margin-inline: -0.55rem;
   }
 
   .heard-swatch {
@@ -1440,7 +1785,9 @@ body::before {
 
 @media (prefers-reduced-motion: reduce) {
   .ambient-wash,
-  .notebook-input {
+  .notebook-input,
+  .canvas-pin,
+  .heard-trigger {
     transition-duration: 0ms;
   }
 }

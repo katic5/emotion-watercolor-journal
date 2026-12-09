@@ -33,6 +33,7 @@ import { createVoiceController, isVoiceInputSupported, type VoiceController } fr
 
 const DEFAULT_AMBIENT_LEFT = 'rgba(182, 168, 198, 0.22)';
 const DEFAULT_AMBIENT_RIGHT = 'rgba(214, 196, 170, 0.20)';
+const HOVER_EXIT_DEBOUNCE_MS = 75;
 
 const COMPOSITION_LABELS: Readonly<Record<CompositionId, string>> = {
   horizon: 'Horizon',
@@ -56,6 +57,26 @@ const TONE_SHIFT_CHOICES: ReadonlyArray<{ id: ToneShift; label: string }> = [
   { id: 'more-intense', label: 'More intense' },
   { id: 'more-complicated', label: 'More complicated' },
 ];
+
+const SHORT_LABEL_STOPWORDS = new Set([
+  'of',
+  'the',
+  'and',
+  'in',
+  'at',
+  'to',
+  'for',
+  'with',
+  'a',
+  'an',
+  'on',
+  'by',
+  'after',
+  'before',
+  'through',
+  'into',
+  'from',
+]);
 
 function getGreetingForHour(hour: number): string {
   if (hour < 12) {
@@ -147,6 +168,76 @@ function toAmbientTint(color: string, alpha: number): string {
 function extractAmbientColors(analysis: EmotionAnalysis): [string, string] {
   const [leftHex, rightHex] = getEmotionAmbientColors(analysis);
   return [toAmbientTint(leftHex, 0.56), toAmbientTint(rightHex, 0.46)];
+}
+
+function getRegionAccentCssColor(emotion: EmotionId, pigmentId?: PigmentId): string {
+  if (pigmentId) {
+    const pigment = getPigment(pigmentId);
+    if (pigment) {
+      return `rgb(${pigment.previewRgb.r}, ${pigment.previewRgb.g}, ${pigment.previewRgb.b})`;
+    }
+  }
+  return getEmotionSwatchColor(emotion);
+}
+
+const MOTIF_SHORT_LABELS: Readonly<Record<string, string>> = {
+  'work-rhythm': 'Work',
+  'family-warmth': 'Home',
+  'reading-solitude': 'Pages',
+  'missing-someone': 'Absence',
+  'decision-fork': 'Choice',
+  'love-intertwine': 'Closeness',
+  'interrupted-effort': 'Friction',
+  'recovery-return': 'Ease',
+  'uncertainty-mist': 'Mist',
+  'achievement-light': 'Pride',
+};
+
+const STATE_SHORT_LABELS: Readonly<Record<string, string>> = {
+  contentment: 'Ease',
+  fatigue: 'Rest',
+  loneliness: 'Solitude',
+  pride: 'Pride',
+  relief: 'Relief',
+  ambivalence: 'Tension',
+  boredom: 'Drift',
+  grief: 'Grief',
+  anticipation: 'Spark',
+  intimacy: 'Warmth',
+  focus: 'Focus',
+  overwhelm: 'Weight',
+  awe: 'Wonder',
+  tension: 'Tension',
+  stillness: 'Stillness',
+};
+
+function makeShortGuideLabel(region: PaintedRegion, usedLabels: Set<string>): string {
+  const candidates: string[] = [];
+  if (region.motif && MOTIF_SHORT_LABELS[region.motif]) {
+    candidates.push(MOTIF_SHORT_LABELS[region.motif]);
+  }
+  const cleaned = region.headline.replace(/[,.:;!?]/g, ' ').replace(/\s+/g, ' ').trim();
+  const words = cleaned
+    .split(' ')
+    .filter((word) => word.length > 2 && !SHORT_LABEL_STOPWORDS.has(word.toLowerCase()));
+  if (words.length > 0) {
+    const lastWord = words[words.length - 1];
+    candidates.push(lastWord.charAt(0).toUpperCase() + lastWord.slice(1));
+    const firstWord = words[0];
+    candidates.push(firstWord.charAt(0).toUpperCase() + firstWord.slice(1));
+  }
+  if (STATE_SHORT_LABELS[region.state]) {
+    candidates.push(STATE_SHORT_LABELS[region.state]);
+  }
+  for (const candidate of candidates) {
+    if (candidate.length <= 10 && !usedLabels.has(candidate.toLowerCase())) {
+      usedLabels.add(candidate.toLowerCase());
+      return candidate;
+    }
+  }
+  const fallback = candidates[0] ?? 'Moment';
+  usedLabels.add(fallback.toLowerCase());
+  return fallback;
 }
 
 function joinTranscript(base: string, finalBuf: string, interim: string): string {
@@ -375,17 +466,27 @@ export function mountJournalApp(root: HTMLElement): () => void {
   exampleButton.textContent = 'or try an example day';
   actionRow.appendChild(exampleButton);
 
-  // Framed watercolor canvas & below-the-painting reflection
+  // Exhibit Stage: left watercolor canvas + right museum placard on desktop; stacked + guide on mobile
   const paintingStage = document.createElement('figure');
   paintingStage.className = 'painting-stage';
   paintingStage.id = 'painting-stage';
   column.appendChild(paintingStage);
 
+  const exhibitGrid = document.createElement('div');
+  exhibitGrid.className = 'exhibit-grid';
+  exhibitGrid.id = 'exhibit-grid';
+  paintingStage.appendChild(exhibitGrid);
+
+  // Left pane: framed canvas + overlay hotspot pins + fixed-height status line + mobile Museum-Guide
+  const artworkPane = document.createElement('div');
+  artworkPane.className = 'artwork-pane';
+  exhibitGrid.appendChild(artworkPane);
+
   const canvasFrame = document.createElement('div');
   canvasFrame.className = 'canvas-frame';
   canvasFrame.id = 'canvas-frame';
   canvasFrame.setAttribute('aria-busy', 'false');
-  paintingStage.appendChild(canvasFrame);
+  artworkPane.appendChild(canvasFrame);
 
   const canvas = document.createElement('canvas');
   canvas.id = 'painting-canvas';
@@ -399,59 +500,128 @@ export function mountJournalApp(root: HTMLElement): () => void {
   );
   canvasFrame.appendChild(canvas);
 
-  // Synced live caption / subtle tap instruction beneath canvas
+  // Lightweight HTML pin overlay (never part of canvas pixels or PNG exports)
+  const canvasPinsLayer = document.createElement('div');
+  canvasPinsLayer.className = 'canvas-pins';
+  canvasPinsLayer.id = 'canvas-pins';
+  canvasPinsLayer.hidden = true;
+  canvasFrame.appendChild(canvasPinsLayer);
+
+  // Fixed-height status & caption line below canvas (0px vertical shift across hover/pin states)
+  const canvasStatusRow = document.createElement('div');
+  canvasStatusRow.className = 'canvas-status-row';
+  canvasStatusRow.id = 'canvas-status-row';
+  canvasStatusRow.hidden = true;
+  artworkPane.appendChild(canvasStatusRow);
+
   const canvasCaption = document.createElement('p');
   canvasCaption.className = 'canvas-caption';
   canvasCaption.id = 'canvas-caption';
-  canvasCaption.hidden = true;
-  paintingStage.appendChild(canvasCaption);
+  canvasStatusRow.appendChild(canvasCaption);
 
-  // Explorable region inspector (appears when tapping/hovering a painted region)
-  const regionInspector = document.createElement('div');
-  regionInspector.className = 'region-inspector';
-  regionInspector.id = 'region-inspector';
-  regionInspector.hidden = true;
-  paintingStage.appendChild(regionInspector);
+  const desktopClearPinButton = document.createElement('button');
+  desktopClearPinButton.type = 'button';
+  desktopClearPinButton.id = 'clear-spotlight-button';
+  desktopClearPinButton.className = 'quiet-action canvas-clear-btn';
+  desktopClearPinButton.textContent = 'Show full painting';
+  desktopClearPinButton.tabIndex = -1;
+  desktopClearPinButton.setAttribute('aria-hidden', 'true');
+  canvasStatusRow.appendChild(desktopClearPinButton);
 
-  const inspectorQuote = document.createElement('p');
-  inspectorQuote.className = 'inspector-quote';
-  inspectorQuote.id = 'inspector-quote';
-  regionInspector.appendChild(inspectorQuote);
+  // Mobile Museum-Guide Explorer (< 960px only via CSS): connected tab strip + active passage card
+  const mobileGuide = document.createElement('div');
+  mobileGuide.className = 'mobile-guide';
+  mobileGuide.id = 'mobile-guide';
+  mobileGuide.hidden = true;
+  artworkPane.appendChild(mobileGuide);
 
-  const inspectorRationale = document.createElement('p');
-  inspectorRationale.className = 'inspector-rationale';
-  inspectorRationale.id = 'inspector-rationale';
-  regionInspector.appendChild(inspectorRationale);
+  const mobileGuideTabs = document.createElement('div');
+  mobileGuideTabs.className = 'guide-tabs';
+  mobileGuideTabs.id = 'mobile-guide-tabs';
+  mobileGuideTabs.setAttribute('role', 'tablist');
+  mobileGuideTabs.setAttribute('aria-label', 'Explore painted regions');
+  mobileGuide.appendChild(mobileGuideTabs);
 
-  const inspectorFooter = document.createElement('div');
-  inspectorFooter.className = 'inspector-footer';
-  regionInspector.appendChild(inspectorFooter);
+  const mobileGuideCard = document.createElement('div');
+  mobileGuideCard.className = 'mobile-guide-card';
+  mobileGuideCard.id = 'mobile-guide-card';
+  mobileGuideCard.setAttribute('role', 'region');
+  mobileGuideCard.setAttribute('aria-label', 'Selected painting region');
+  mobileGuideCard.hidden = true;
+  mobileGuide.appendChild(mobileGuideCard);
 
-  const inspectorPigment = document.createElement('span');
-  inspectorPigment.className = 'inspector-pigment';
-  inspectorFooter.appendChild(inspectorPigment);
+  const mobileCardTop = document.createElement('div');
+  mobileCardTop.className = 'mobile-guide-top';
+  mobileGuideCard.appendChild(mobileCardTop);
 
-  const inspectorPigmentDot = document.createElement('span');
-  inspectorPigmentDot.className = 'pigment-dot';
-  inspectorPigmentDot.setAttribute('aria-hidden', 'true');
-  inspectorPigment.appendChild(inspectorPigmentDot);
+  const mobileCardPigment = document.createElement('span');
+  mobileCardPigment.className = 'mobile-guide-pigment';
+  mobileCardTop.appendChild(mobileCardPigment);
 
-  const inspectorPigmentName = document.createElement('span');
-  inspectorPigmentName.id = 'inspector-pigment-name';
-  inspectorPigment.appendChild(inspectorPigmentName);
+  const mobileCardDot = document.createElement('span');
+  mobileCardDot.className = 'pigment-dot';
+  mobileCardDot.setAttribute('aria-hidden', 'true');
+  mobileCardPigment.appendChild(mobileCardDot);
 
-  const clearSpotlightButton = document.createElement('button');
-  clearSpotlightButton.type = 'button';
-  clearSpotlightButton.id = 'clear-spotlight-button';
-  clearSpotlightButton.className = 'quiet-action inspector-clear-btn';
-  clearSpotlightButton.textContent = 'Show full painting';
-  inspectorFooter.appendChild(clearSpotlightButton);
+  const mobileCardPigmentName = document.createElement('span');
+  mobileCardPigmentName.id = 'mobile-guide-pigment-name';
+  mobileCardPigment.appendChild(mobileCardPigmentName);
 
+  const mobileCardStep = document.createElement('span');
+  mobileCardStep.className = 'mobile-guide-step';
+  mobileCardStep.id = 'mobile-guide-step';
+  mobileCardTop.appendChild(mobileCardStep);
+
+  const mobileCardHeadline = document.createElement('p');
+  mobileCardHeadline.className = 'mobile-guide-headline';
+  mobileCardHeadline.id = 'mobile-guide-headline';
+  mobileGuideCard.appendChild(mobileCardHeadline);
+
+  const mobileCardQuote = document.createElement('p');
+  mobileCardQuote.className = 'mobile-guide-quote';
+  mobileCardQuote.id = 'mobile-guide-quote';
+  mobileGuideCard.appendChild(mobileCardQuote);
+
+  const mobileCardRationale = document.createElement('p');
+  mobileCardRationale.className = 'mobile-guide-rationale';
+  mobileCardRationale.id = 'mobile-guide-rationale';
+  mobileGuideCard.appendChild(mobileCardRationale);
+
+  const mobileCardNav = document.createElement('div');
+  mobileCardNav.className = 'mobile-guide-nav';
+  mobileGuideCard.appendChild(mobileCardNav);
+
+  const mobileStepButtons = document.createElement('div');
+  mobileStepButtons.className = 'mobile-guide-steps';
+  mobileCardNav.appendChild(mobileStepButtons);
+
+  const mobilePrevButton = document.createElement('button');
+  mobilePrevButton.type = 'button';
+  mobilePrevButton.id = 'mobile-guide-prev';
+  mobilePrevButton.className = 'quiet-action mobile-guide-btn';
+  mobilePrevButton.textContent = 'Previous';
+  mobileStepButtons.appendChild(mobilePrevButton);
+
+  const mobileNextButton = document.createElement('button');
+  mobileNextButton.type = 'button';
+  mobileNextButton.id = 'mobile-guide-next';
+  mobileNextButton.className = 'quiet-action mobile-guide-btn';
+  mobileNextButton.textContent = 'Next';
+  mobileStepButtons.appendChild(mobileNextButton);
+
+  const mobileFullViewButton = document.createElement('button');
+  mobileFullViewButton.type = 'button';
+  mobileFullViewButton.id = 'mobile-guide-full';
+  mobileFullViewButton.className = 'quiet-action mobile-guide-btn';
+  mobileFullViewButton.textContent = 'Full view';
+  mobileCardNav.appendChild(mobileFullViewButton);
+
+  // Right pane: Museum Placard (editable italic title, reflection, permanently mounted WHAT I HEARD)
   const placard = document.createElement('figcaption');
   placard.className = 'placard';
   placard.id = 'placard';
   placard.hidden = true;
-  paintingStage.appendChild(placard);
+  exhibitGrid.appendChild(placard);
 
   // Editable italic title
   const titleWrap = document.createElement('div');
@@ -506,18 +676,25 @@ export function mountJournalApp(root: HTMLElement): () => void {
   heardList.setAttribute('aria-labelledby', 'heard-label');
   placard.appendChild(heardList);
 
+  // Unified lower exhibit footer below the 2-column stage
+  const exhibitFooter = document.createElement('div');
+  exhibitFooter.className = 'exhibit-footer';
+  exhibitFooter.id = 'exhibit-footer';
+  exhibitFooter.hidden = true;
+  paintingStage.appendChild(exhibitFooter);
+
   // Quiet contemplative reflective question
   const reflectiveQuestion = document.createElement('p');
   reflectiveQuestion.className = 'reflective-question';
   reflectiveQuestion.id = 'reflective-question';
   reflectiveQuestion.hidden = true;
-  placard.appendChild(reflectiveQuestion);
+  exhibitFooter.appendChild(reflectiveQuestion);
 
   // "Did I understand your day?" gentle artist correction
   const correctionSection = document.createElement('div');
   correctionSection.className = 'correction-section';
   correctionSection.id = 'correction-section';
-  placard.appendChild(correctionSection);
+  exhibitFooter.appendChild(correctionSection);
 
   const correctionRow = document.createElement('div');
   correctionRow.className = 'correction-row';
@@ -586,7 +763,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
   // Upgraded artwork action bar
   const placardActions = document.createElement('div');
   placardActions.className = 'placard-actions';
-  placard.appendChild(placardActions);
+  exhibitFooter.appendChild(placardActions);
 
   const keepButton = document.createElement('button');
   keepButton.type = 'button';
@@ -775,6 +952,8 @@ export function mountJournalApp(root: HTMLElement): () => void {
   let currentRegions: readonly PaintedRegion[] = [];
   let pinnedRegionId: string | null = null;
   let hoveredRegionId: string | null = null;
+  let lastRenderedSpotlightId: string | null = null;
+  let hoverClearTimer: number | null = null;
 
   let activeArchiveTab: 'gallery' | 'calendar' = 'gallery';
   const initialCalDate =
@@ -808,6 +987,13 @@ export function mountJournalApp(root: HTMLElement): () => void {
       liveStatus.textContent = message;
       announceTimer = null;
     }, 60);
+  };
+
+  const cancelHoverClearTimer = (): void => {
+    if (hoverClearTimer !== null) {
+      window.clearTimeout(hoverClearTimer);
+      hoverClearTimer = null;
+    }
   };
 
   const setFormHint = (message: string | null): void => {
@@ -947,80 +1133,261 @@ export function mountJournalApp(root: HTMLElement): () => void {
     }
   };
 
-  const updateRegionSpotlightUi = (): void => {
-    const activeId = pinnedRegionId ?? hoveredRegionId;
-    if (currentPaintHandle && !isPainting) {
-      currentPaintHandle.setSpotlightRegion(activeId);
+  const syncRegionSpotlightUi = (): void => {
+    const effectiveId = pinnedRegionId ?? hoveredRegionId;
+
+    if (currentPaintHandle && !isPainting && effectiveId !== lastRenderedSpotlightId) {
+      lastRenderedSpotlightId = effectiveId;
+      currentPaintHandle.setSpotlightRegion(effectiveId);
     }
 
-    const activeRegion =
-      activeId !== null
-        ? currentRegions.find((region) => region.id === activeId) ?? null
-        : null;
+    const activeIndex =
+      effectiveId !== null
+        ? currentRegions.findIndex((region) => region.id === effectiveId)
+        : -1;
+    const activeRegion = activeIndex >= 0 ? currentRegions[activeIndex] : null;
 
-    // Highlight reciprocal row inside WHAT I HEARD
+    const pinnedIndex =
+      pinnedRegionId !== null
+        ? currentRegions.findIndex((region) => region.id === pinnedRegionId)
+        : -1;
+    const pinnedRegion = pinnedIndex >= 0 ? currentRegions[pinnedIndex] : null;
+
+    // 1. Update right-side WHAT I HEARD rows purely visually (0px layout shift!)
+    heardList.classList.toggle('has-spotlight', effectiveId !== null && !isPainting);
     const triggerButtons = heardList.querySelectorAll<HTMLButtonElement>('.heard-trigger');
     triggerButtons.forEach((btn) => {
       const id = btn.dataset.regionId || null;
-      const isActive = id !== null && id === activeId;
+      const isActive = id !== null && id === effectiveId && !isPainting;
       const isPinned = id !== null && id === pinnedRegionId;
       btn.classList.toggle('is-spotlighted', isActive);
       btn.setAttribute('aria-pressed', isPinned ? 'true' : 'false');
     });
 
-    if (activeRegion && !isPainting) {
-      inspectorQuote.textContent = activeRegion.quote
-        ? `\u201C${activeRegion.quote}\u201D`
-        : activeRegion.headline;
-      inspectorRationale.textContent = activeRegion.visualRationale;
-      const pigment = getPigment(activeRegion.pigmentId);
-      inspectorPigmentDot.style.backgroundColor = pigment
-        ? `rgb(${pigment.previewRgb.r}, ${pigment.previewRgb.g}, ${pigment.previewRgb.b})`
-        : getEmotionSwatchColor(activeRegion.emotion);
-      inspectorPigmentName.textContent = activeRegion.pigmentName;
-      clearSpotlightButton.hidden = pinnedRegionId === null;
-      regionInspector.hidden = false;
-    } else {
-      regionInspector.hidden = true;
+    // 2. Update canvas overlay hotspot pins
+    canvasFrame.classList.toggle('has-pin-selection', pinnedRegionId !== null);
+    const pinButtons = canvasPinsLayer.querySelectorAll<HTMLButtonElement>('.canvas-pin');
+    pinButtons.forEach((pin) => {
+      const id = pin.dataset.regionId || null;
+      const isActive = id !== null && id === effectiveId && !isPainting;
+      const isPinned = id !== null && id === pinnedRegionId;
+      pin.classList.toggle('is-active', isActive);
+      pin.classList.toggle('is-pinned', isPinned);
+      pin.setAttribute('aria-pressed', isPinned ? 'true' : 'false');
+    });
+
+    // 3. Update fixed-height caption row beneath canvas (never changes height!)
+    if (!isPainting && currentRegions.length > 0) {
+      canvasStatusRow.hidden = false;
+      canvasCaption.classList.remove('is-live-quote');
+      if (pinnedRegion) {
+        canvasCaption.textContent = `Pinned \u00B7 ${pinnedRegion.headline}`;
+      } else if (activeRegion) {
+        canvasCaption.textContent = `${activeRegion.headline} \u00B7 click to pin`;
+      } else {
+        canvasCaption.textContent = 'Hover or click a painted region to explore';
+      }
+
+      const showClear = pinnedRegionId !== null;
+      desktopClearPinButton.classList.toggle('is-visible', showClear);
+      desktopClearPinButton.tabIndex = showClear ? 0 : -1;
+      desktopClearPinButton.setAttribute('aria-hidden', showClear ? 'false' : 'true');
     }
 
-    if (!isPainting && currentRegions.length > 0) {
-      canvasCaption.hidden = false;
-      canvasCaption.classList.remove('is-live-quote');
-      canvasCaption.textContent =
-        pinnedRegionId !== null
-          ? 'Press Escape or click empty paper to return to the full painting'
-          : 'Tap any region of the painting to read the words behind it';
+    // 4. Sync mobile Museum-Guide tab strip and active passage guide card
+    const guideTabButtons = mobileGuideTabs.querySelectorAll<HTMLButtonElement>('.guide-tab');
+    guideTabButtons.forEach((tab) => {
+      const tabRegionId = tab.dataset.regionId || null;
+      const selected = tabRegionId === pinnedRegionId;
+      tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+      tab.tabIndex = selected ? 0 : -1;
+    });
+
+    if (pinnedRegion && !isPainting) {
+      mobileCardDot.style.backgroundColor = getRegionAccentCssColor(
+        pinnedRegion.emotion,
+        pinnedRegion.pigmentId,
+      );
+      mobileCardPigmentName.textContent = pinnedRegion.pigmentName;
+      mobileCardStep.textContent = `${pinnedIndex + 1} of ${currentRegions.length}`;
+      mobileCardHeadline.textContent = pinnedRegion.headline;
+      mobileCardQuote.textContent = pinnedRegion.quote
+        ? `\u201C${pinnedRegion.quote}\u201D`
+        : '';
+      mobileCardQuote.hidden = !pinnedRegion.quote;
+      mobileCardRationale.textContent = pinnedRegion.visualRationale;
+      mobilePrevButton.hidden = currentRegions.length <= 1;
+      mobileNextButton.hidden = currentRegions.length <= 1;
+      mobileGuideCard.hidden = false;
+    } else {
+      mobileGuideCard.hidden = true;
     }
   };
 
+  const setHoveredRegion = (nextId: string | null): void => {
+    if (isPainting || pinnedRegionId !== null) {
+      return;
+    }
+    if (nextId !== null) {
+      cancelHoverClearTimer();
+      if (hoveredRegionId !== nextId) {
+        hoveredRegionId = nextId;
+        syncRegionSpotlightUi();
+      }
+      return;
+    }
+
+    if (hoveredRegionId === null || hoverClearTimer !== null) {
+      return;
+    }
+    hoverClearTimer = window.setTimeout(() => {
+      hoverClearTimer = null;
+      if (pinnedRegionId === null && hoveredRegionId !== null) {
+        hoveredRegionId = null;
+        syncRegionSpotlightUi();
+      }
+    }, HOVER_EXIT_DEBOUNCE_MS);
+  };
+
   const clearSpotlight = (announceChange = false): void => {
+    cancelHoverClearTimer();
     if (pinnedRegionId === null && hoveredRegionId === null) {
       return;
     }
     pinnedRegionId = null;
     hoveredRegionId = null;
-    updateRegionSpotlightUi();
+    syncRegionSpotlightUi();
     if (announceChange) {
       announce('Showing full painting.');
     }
   };
 
-  const toggleRegionPin = (region: PaintedRegion): void => {
+  const selectPinnedRegion = (region: PaintedRegion | null, announceChange = true): void => {
+    cancelHoverClearTimer();
     if (isPainting && currentPaintHandle) {
       currentPaintHandle.finishNow();
     }
-    if (pinnedRegionId === region.id) {
-      pinnedRegionId = null;
-      hoveredRegionId = null;
-      updateRegionSpotlightUi();
-      announce('Showing full painting.');
-    } else {
-      pinnedRegionId = region.id;
-      hoveredRegionId = null;
-      updateRegionSpotlightUi();
-      announce(`Spotlighting ${region.headline}. ${region.visualRationale}`);
+    hoveredRegionId = null;
+    pinnedRegionId = region ? region.id : null;
+    syncRegionSpotlightUi();
+
+    if (announceChange) {
+      if (region) {
+        announce(`Spotlighting ${region.headline}. ${region.visualRationale}`);
+      } else {
+        announce('Showing full painting.');
+      }
     }
+  };
+
+  const toggleRegionPin = (region: PaintedRegion): void => {
+    if (pinnedRegionId === region.id) {
+      selectPinnedRegion(null, true);
+    } else {
+      selectPinnedRegion(region, true);
+    }
+  };
+
+  const renderCanvasPinsAndMobileGuide = (regions: readonly PaintedRegion[]): void => {
+    canvasPinsLayer.replaceChildren();
+    mobileGuideTabs.replaceChildren();
+
+    if (regions.length === 0) {
+      canvasPinsLayer.hidden = true;
+      mobileGuide.hidden = true;
+      mobileGuideCard.hidden = true;
+      return;
+    }
+
+    canvasPinsLayer.hidden = false;
+    mobileGuide.hidden = false;
+
+    // Full view tab in mobile Museum-Guide
+    const fullTab = document.createElement('button');
+    fullTab.type = 'button';
+    fullTab.className = 'guide-tab';
+    fullTab.id = 'guide-tab-full';
+    fullTab.setAttribute('role', 'tab');
+    fullTab.setAttribute('aria-selected', 'true');
+    fullTab.tabIndex = 0;
+    fullTab.dataset.regionId = '';
+    fullTab.textContent = 'Full view';
+    fullTab.addEventListener('click', () => {
+      selectPinnedRegion(null, true);
+    });
+    mobileGuideTabs.appendChild(fullTab);
+
+    const usedLabels = new Set<string>();
+
+    regions.forEach((region, index) => {
+      const accentColor = getRegionAccentCssColor(region.emotion, region.pigmentId);
+      const stepNum = index + 1;
+
+      // Subtle HTML overlay pin positioned over the region's visual center
+      const pin = document.createElement('button');
+      pin.type = 'button';
+      pin.className = 'canvas-pin';
+      pin.dataset.regionId = region.id;
+      pin.setAttribute('aria-pressed', 'false');
+      pin.setAttribute('aria-label', `Explore region ${stepNum}: ${region.headline}`);
+      const leftPct = Math.max(8, Math.min(92, region.bounds.cx * 100));
+      const topPct = Math.max(10, Math.min(90, region.bounds.cy * 100));
+      pin.style.left = `${leftPct.toFixed(1)}%`;
+      pin.style.top = `${topPct.toFixed(1)}%`;
+      pin.style.setProperty('--pin-color', accentColor);
+
+      const pinRing = document.createElement('span');
+      pinRing.className = 'canvas-pin-ring';
+      pinRing.setAttribute('aria-hidden', 'true');
+      pinRing.textContent = String(stepNum);
+      pin.appendChild(pinRing);
+
+      pin.addEventListener('click', (event) => {
+        event.stopPropagation();
+        toggleRegionPin(region);
+      });
+      pin.addEventListener('pointerenter', (event) => {
+        if (event.pointerType === 'mouse') {
+          setHoveredRegion(region.id);
+        }
+      });
+      pin.addEventListener('focus', () => {
+        if (pinnedRegionId === null) {
+          setHoveredRegion(region.id);
+        }
+      });
+      pin.addEventListener('blur', () => {
+        if (pinnedRegionId === null) {
+          setHoveredRegion(null);
+        }
+      });
+      canvasPinsLayer.appendChild(pin);
+
+      // Mobile Museum-Guide region tab
+      const regionTab = document.createElement('button');
+      regionTab.type = 'button';
+      regionTab.className = 'guide-tab';
+      regionTab.id = `guide-tab-${stepNum}`;
+      regionTab.setAttribute('role', 'tab');
+      regionTab.setAttribute('aria-selected', 'false');
+      regionTab.tabIndex = -1;
+      regionTab.dataset.regionId = region.id;
+
+      const dot = document.createElement('span');
+      dot.className = 'pigment-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      dot.style.backgroundColor = accentColor;
+      regionTab.appendChild(dot);
+
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = `${stepNum} \u00B7 ${makeShortGuideLabel(region, usedLabels)}`;
+      regionTab.appendChild(labelSpan);
+
+      regionTab.addEventListener('click', () => {
+        selectPinnedRegion(region, true);
+      });
+      mobileGuideTabs.appendChild(regionTab);
+    });
   };
 
   const buildHeardDisplayItems = (
@@ -1066,12 +1433,15 @@ export function mountJournalApp(root: HTMLElement): () => void {
     const items = buildHeardDisplayItems(analysis, regions);
 
     items.forEach((item, index) => {
+      const accentColor = getRegionAccentCssColor(item.emotion, item.pigmentId);
+
       const li = document.createElement('li');
       li.className = 'heard-item';
 
       const trigger = document.createElement('button');
       trigger.type = 'button';
       trigger.className = 'heard-trigger';
+      trigger.style.setProperty('--row-pigment', accentColor);
       if (item.regionId) {
         trigger.dataset.regionId = item.regionId;
       }
@@ -1108,6 +1478,30 @@ export function mountJournalApp(root: HTMLElement): () => void {
         copy.appendChild(quote);
       }
 
+      if (item.pigmentName || item.visualRationale) {
+        const rationaleRow = document.createElement('span');
+        rationaleRow.className = 'heard-rationale';
+
+        if (item.pigmentName) {
+          const pigmentNameSpan = document.createElement('span');
+          pigmentNameSpan.className = 'heard-pigment-name';
+          pigmentNameSpan.textContent = item.pigmentName;
+          rationaleRow.appendChild(pigmentNameSpan);
+        }
+
+        if (item.pigmentName && item.visualRationale) {
+          rationaleRow.appendChild(document.createTextNode(' \u00B7 '));
+        }
+
+        if (item.visualRationale) {
+          const rationaleText = document.createElement('span');
+          rationaleText.textContent = item.visualRationale;
+          rationaleRow.appendChild(rationaleText);
+        }
+
+        copy.appendChild(rationaleRow);
+      }
+
       trigger.appendChild(copy);
       heardList.appendChild(li);
 
@@ -1123,18 +1517,33 @@ export function mountJournalApp(root: HTMLElement): () => void {
         const matchedRegion = regions.find((r) => r.id === item.regionId) ?? null;
         if (matchedRegion) {
           trigger.addEventListener('click', () => {
+            const wasPinned = pinnedRegionId === matchedRegion.id;
             toggleRegionPin(matchedRegion);
+            if (!wasPinned && window.innerWidth < 960) {
+              paintingStage.scrollIntoView({
+                behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+                block: 'start',
+              });
+            }
           });
           trigger.addEventListener('pointerenter', (ev) => {
-            if (ev.pointerType === 'mouse' && pinnedRegionId === null && !isPainting) {
-              hoveredRegionId = matchedRegion.id;
-              updateRegionSpotlightUi();
+            if (ev.pointerType === 'mouse') {
+              setHoveredRegion(matchedRegion.id);
             }
           });
           trigger.addEventListener('pointerleave', (ev) => {
-            if (ev.pointerType === 'mouse' && pinnedRegionId === null && !isPainting) {
-              hoveredRegionId = null;
-              updateRegionSpotlightUi();
+            if (ev.pointerType === 'mouse') {
+              setHoveredRegion(null);
+            }
+          });
+          trigger.addEventListener('focus', () => {
+            if (pinnedRegionId === null) {
+              setHoveredRegion(matchedRegion.id);
+            }
+          });
+          trigger.addEventListener('blur', () => {
+            if (pinnedRegionId === null) {
+              setHoveredRegion(null);
             }
           });
         }
@@ -1163,8 +1572,11 @@ export function mountJournalApp(root: HTMLElement): () => void {
     updateCorrectionUi();
 
     placard.hidden = false;
+    exhibitFooter.hidden = false;
     placard.classList.remove('is-entering');
+    renderCanvasPinsAndMobileGuide(regions);
     renderHeardItems(analysis, regions, textureSeedOffset);
+
     if (animateReveal) {
       void placard.offsetWidth;
       placard.classList.add('is-entering');
@@ -1176,6 +1588,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
     paintButton.textContent = busy ? 'Painting...' : 'Paint my day';
     paintButton.classList.toggle('is-painting', busy);
     canvasFrame.setAttribute('aria-busy', busy ? 'true' : 'false');
+    canvasFrame.classList.toggle('is-painting', busy);
   };
 
   const paintOnMainCanvas = (
@@ -1189,6 +1602,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
       collapseEditor?: boolean;
     },
   ): void => {
+    cancelHoverClearTimer();
     if (currentPaintHandle) {
       currentPaintHandle.cancel();
       currentPaintHandle = null;
@@ -1200,7 +1614,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
     isKept = options.kept;
     pinnedRegionId = null;
     hoveredRegionId = null;
-    regionInspector.hidden = true;
+    lastRenderedSpotlightId = null;
 
     isImmersive = true;
     if (options.collapseEditor !== false) {
@@ -1215,14 +1629,21 @@ export function mountJournalApp(root: HTMLElement): () => void {
       `Watercolor painting titled ${getDisplayTitle()}, expressing ${emotionSummary}.`,
     );
 
-    lastCanvasWidth = canvas.getBoundingClientRect().width || 680;
+    // Ensure exhibit layout is applied before measuring canvas width for crisp DPI rendering
+    placard.hidden = false;
+    exhibitFooter.hidden = false;
+    lastCanvasWidth = canvas.getBoundingClientRect().width || 620;
+
     const shouldAnimate = options.animate && !prefersReducedMotion();
 
     if (shouldAnimate) {
       setPaintingBusy(true);
-      canvasCaption.hidden = false;
+      canvasStatusRow.hidden = false;
       canvasCaption.classList.add('is-live-quote');
       canvasCaption.textContent = 'Listening to your words...';
+      desktopClearPinButton.classList.remove('is-visible');
+      desktopClearPinButton.tabIndex = -1;
+      desktopClearPinButton.setAttribute('aria-hidden', 'true');
 
       currentPaintHandle = paintEmotion(canvas, analysis, {
         compositionSeed: analysis.seed,
@@ -1234,18 +1655,19 @@ export function mountJournalApp(root: HTMLElement): () => void {
             return;
           }
           if (region && region.quote) {
-            canvasCaption.hidden = false;
+            canvasStatusRow.hidden = false;
             canvasCaption.classList.add('is-live-quote');
             canvasCaption.textContent = `\u201C${region.quote}\u201D`;
           } else if (region) {
-            canvasCaption.hidden = false;
+            canvasStatusRow.hidden = false;
             canvasCaption.classList.add('is-live-quote');
             canvasCaption.textContent = region.headline;
           }
         },
         onComplete: () => {
           setPaintingBusy(false);
-          updateRegionSpotlightUi();
+          lastRenderedSpotlightId = null;
+          syncRegionSpotlightUi();
           announce(`Painted ${getDisplayTitle()}.`);
         },
       });
@@ -1268,7 +1690,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
     );
 
     if (!shouldAnimate) {
-      updateRegionSpotlightUi();
+      syncRegionSpotlightUi();
     }
   };
 
@@ -1297,6 +1719,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
   };
 
   const drawBlankPaper = (): void => {
+    cancelHoverClearTimer();
     if (currentPaintHandle) {
       currentPaintHandle.cancel();
       currentPaintHandle = null;
@@ -1304,8 +1727,12 @@ export function mountJournalApp(root: HTMLElement): () => void {
     currentRegions = [];
     pinnedRegionId = null;
     hoveredRegionId = null;
-    canvasCaption.hidden = true;
-    regionInspector.hidden = true;
+    lastRenderedSpotlightId = null;
+    canvasPinsLayer.replaceChildren();
+    canvasPinsLayer.hidden = true;
+    canvasStatusRow.hidden = true;
+    mobileGuide.hidden = true;
+    mobileGuideCard.hidden = true;
     canvas.style.cursor = 'default';
     lastCanvasWidth = canvas.getBoundingClientRect().width || 680;
     renderEmptyPaper(canvas, 17);
@@ -1534,7 +1961,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
     }
   };
 
-  // Segmented tabs interaction (click + WAI-ARIA Arrow/Home/End keyboard navigation)
+  // Segmented tabs interaction (Past days Gallery / Month calendar)
   galleryTab.addEventListener('click', () => setArchiveTab('gallery'));
   calendarTab.addEventListener('click', () => setArchiveTab('calendar'));
   tablist.addEventListener('keydown', (event) => {
@@ -1548,6 +1975,60 @@ export function mountJournalApp(root: HTMLElement): () => void {
       event.preventDefault();
       setArchiveTab('calendar', true);
     }
+  });
+
+  // Mobile Museum-Guide keyboard & Previous/Next stepping
+  mobileGuideTabs.addEventListener('keydown', (event) => {
+    const tabs = Array.from(mobileGuideTabs.querySelectorAll<HTMLButtonElement>('.guide-tab'));
+    if (tabs.length <= 1) {
+      return;
+    }
+    const currentIndex = tabs.findIndex((tab) => tab.getAttribute('aria-selected') === 'true');
+    let nextIndex = currentIndex;
+    if (event.key === 'ArrowRight') {
+      nextIndex = (currentIndex + 1 + tabs.length) % tabs.length;
+    } else if (event.key === 'ArrowLeft') {
+      nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = tabs.length - 1;
+    } else {
+      return;
+    }
+    event.preventDefault();
+    const targetTab = tabs[nextIndex];
+    if (!targetTab) {
+      return;
+    }
+    const targetRegionId = targetTab.dataset.regionId || null;
+    const region = targetRegionId
+      ? currentRegions.find((item) => item.id === targetRegionId) ?? null
+      : null;
+    selectPinnedRegion(region, true);
+    targetTab.focus();
+  });
+
+  mobilePrevButton.addEventListener('click', () => {
+    if (currentRegions.length === 0) {
+      return;
+    }
+    const idx = currentRegions.findIndex((r) => r.id === pinnedRegionId);
+    const nextIdx = idx <= 0 ? currentRegions.length - 1 : idx - 1;
+    selectPinnedRegion(currentRegions[nextIdx] ?? null, true);
+  });
+
+  mobileNextButton.addEventListener('click', () => {
+    if (currentRegions.length === 0) {
+      return;
+    }
+    const idx = currentRegions.findIndex((r) => r.id === pinnedRegionId);
+    const nextIdx = idx < 0 || idx >= currentRegions.length - 1 ? 0 : idx + 1;
+    selectPinnedRegion(currentRegions[nextIdx] ?? null, true);
+  });
+
+  mobileFullViewButton.addEventListener('click', () => {
+    selectPinnedRegion(null, true);
   });
 
   // Inline editable title interactions
@@ -1612,7 +2093,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
     }
   });
 
-  // Canvas pointer exploration (hover preview + tap/click spotlight)
+  // Canvas pointer exploration (debounced hover preview + click-to-pin)
   const getNormalizedPoint = (event: PointerEvent | MouseEvent): [number, number] | null => {
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) {
@@ -1633,21 +2114,13 @@ export function mountJournalApp(root: HTMLElement): () => void {
     }
     const hit = currentPaintHandle.hitTestRegion(pt[0], pt[1]);
     canvas.style.cursor = hit ? 'pointer' : 'default';
-
-    if (pinnedRegionId === null) {
-      const nextHover = hit ? hit.id : null;
-      if (nextHover !== hoveredRegionId) {
-        hoveredRegionId = nextHover;
-        updateRegionSpotlightUi();
-      }
-    }
+    setHoveredRegion(hit ? hit.id : null);
   });
 
-  canvas.addEventListener('pointerleave', () => {
-    canvas.style.cursor = 'default';
-    if (hoveredRegionId !== null) {
-      hoveredRegionId = null;
-      updateRegionSpotlightUi();
+  canvasFrame.addEventListener('pointerleave', (event) => {
+    if (event.pointerType === 'mouse') {
+      canvas.style.cursor = 'default';
+      setHoveredRegion(null);
     }
   });
 
@@ -1670,7 +2143,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
     }
   });
 
-  clearSpotlightButton.addEventListener('click', () => clearSpotlight(true));
+  desktopClearPinButton.addEventListener('click', () => clearSpotlight(true));
 
   const onDocumentKeydown = (event: KeyboardEvent): void => {
     if (event.key === 'Escape' && !isEditingTitle && pinnedRegionId !== null) {
@@ -1890,7 +2363,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
     announce(`Kept ${getDisplayTitle()} in your journal.`);
   });
 
-  // Download artwork PNG
+  // Download artwork PNG (pure canvas only; never includes HTML pins)
   downloadButton.addEventListener('click', () => {
     if (!currentAnalysis) {
       return;
@@ -1910,7 +2383,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
     announce(`Downloaded ${getDisplayTitle()} as PNG.`);
   });
 
-  // Dated archival gallery postcard PNG
+  // Dated archival gallery postcard PNG (portrait 4:5 mat; never includes HTML pins)
   postcardButton.addEventListener('click', () => {
     if (!currentAnalysis) {
       return;
@@ -1970,6 +2443,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
 
   // Write another day -> return to clean writing view
   anotherButton.addEventListener('click', () => {
+    cancelHoverClearTimer();
     if (currentPaintHandle) {
       currentPaintHandle.cancel();
       currentPaintHandle = null;
@@ -2000,6 +2474,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
 
     syncImmersiveLayout();
     placard.hidden = true;
+    exhibitFooter.hidden = true;
     placard.classList.remove('is-entering');
     setAmbientForAnalysis(null);
     drawBlankPaper();
@@ -2025,7 +2500,9 @@ export function mountJournalApp(root: HTMLElement): () => void {
     link.click();
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setBackupStatus(`Exported ${entries.length} kept ${entries.length === 1 ? 'day' : 'days'} as JSON.`);
+    setBackupStatus(
+      `Exported ${entries.length} kept ${entries.length === 1 ? 'day' : 'days'} as JSON.`,
+    );
     announce('Exported journal backup as JSON.');
   });
 
@@ -2089,9 +2566,8 @@ export function mountJournalApp(root: HTMLElement): () => void {
             animate: false,
           });
           currentRegions = currentPaintHandle.getRegions();
-          if (pinnedRegionId) {
-            currentPaintHandle.setSpotlightRegion(pinnedRegionId);
-          }
+          lastRenderedSpotlightId = null;
+          syncRegionSpotlightUi();
         } else {
           drawBlankPaper();
         }
@@ -2101,6 +2577,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
   }
 
   return () => {
+    cancelHoverClearTimer();
     if (currentPaintHandle) {
       currentPaintHandle.cancel();
     }
