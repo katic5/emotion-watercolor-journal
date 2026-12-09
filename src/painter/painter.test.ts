@@ -321,60 +321,77 @@ describe('Artistic Director (v3): 12 distinct structural compositions & permissi
     );
   }
 
-  function estimateBloomArea(plan: ReturnType<typeof directComposition>): number {
-    return plan.blooms.reduce((sum, b) => sum + Math.PI * b.radiusX * b.radiusY, 0);
+  function estimatePaintedArea(plan: ReturnType<typeof directComposition>): number {
+    const bloomArea = plan.blooms.reduce((sum, b) => sum + Math.PI * b.radiusX * b.radiusY, 0);
+    const washArea = plan.flatWashes.reduce((sum, w) => {
+      const len = Math.hypot(w.p2.x - w.p0.x, w.p2.y - w.p0.y);
+      const avgW = (w.widthStart + w.widthEnd) * 0.5;
+      return sum + len * avgW * w.opacity * 1.4;
+    }, 0);
+    return bloomArea + washArea;
   }
 
-  it('produces structurally distinct silhouettes across all 12 compositions (grayscale diversity)', () => {
+  it('produces monumental, structurally distinct fine-art silhouettes across all 12 compositions', () => {
     expect(ALL_COMPOSITION_IDS).toHaveLength(12);
     const plans = Object.fromEntries(
       ALL_COMPOSITION_IDS.map((c) => [c, planForComposition(c)])
     ) as Record<CompositionId, ReturnType<typeof directComposition>>;
 
-    // 1. Radical restraint & negative space: stillness & solitude leave far more empty paper than collision/eruption
-    expect(plans.stillness.blooms.length).toBeLessThanOrEqual(2);
+    // 1. Stillness: Agnes Martin/Turner luminous minimalist horizontal veils, zero tendrils/splatters/strokes
+    expect(plans.stillness.flatWashes.length).toBeGreaterThanOrEqual(2);
     expect(plans.stillness.tendrils.length).toBe(0);
     expect(plans.stillness.splatters.length).toBe(0);
     expect(plans.stillness.wetStrokes.length).toBe(0);
     expect(plans.stillness.dryBrushes.length).toBe(0);
-    expect(estimateBloomArea(plans.stillness)).toBeLessThan(estimateBloomArea(plans.eruption) * 0.45);
-    expect(estimateBloomArea(plans.solitude)).toBeLessThan(estimateBloomArea(plans.collision) * 0.65);
+    expect(plans.stillness.drips.length).toBe(0);
+    expect(estimatePaintedArea(plans.stillness)).toBeLessThan(estimatePaintedArea(plans.eruption) * 0.35);
 
-    // 2. Horizon: ultra-wide flat horizontal bands, zero tendrils, zero splatters
-    const horizonAspect =
-      plans.horizon.blooms.reduce((acc, b) => acc + b.radiusX / b.radiusY, 0) /
-      plans.horizon.blooms.length;
-    expect(horizonAspect).toBeGreaterThan(2.8);
+    // 2. Horizon: monumental edge-to-edge horizontal hake flat washes bleeding off left & right edges!
+    expect(plans.horizon.flatWashes.length).toBeGreaterThanOrEqual(4);
+    expect(plans.horizon.flatWashes.some((w) => w.p0.x < 0 && w.p2.x > 1)).toBe(true);
     expect(plans.horizon.tendrils.length).toBe(0);
     expect(plans.horizon.splatters.length).toBe(0);
+    expect(plans.horizon.drips.length).toBe(0);
 
-    // 3. Descent vs Ascent: descent sits much lower vertically than ascent
-    const meanCy = (p: ReturnType<typeof directComposition>) =>
-      p.blooms.reduce((acc, b) => acc + b.cy, 0) / p.blooms.length;
-    expect(meanCy(plans.descent)).toBeGreaterThan(0.65);
-    expect(meanCy(plans.descent)).toBeGreaterThan(meanCy(plans.ascent) + 0.14);
+    // 3. Descent vs Ascent: descent anchors heavy mineral pools & drips low; ascent surges upward off upper-right
+    const meanWeightY = (p: ReturnType<typeof directComposition>) => {
+      const ys = [
+        ...p.blooms.map((b) => b.cy),
+        ...p.flatWashes.map((w) => (w.p0.y + w.p1.y + w.p2.y) / 3),
+      ];
+      return ys.reduce((a, y) => a + y, 0) / Math.max(1, ys.length);
+    };
+    expect(meanWeightY(plans.descent)).toBeGreaterThan(0.65);
+    expect(meanWeightY(plans.descent)).toBeGreaterThan(meanWeightY(plans.ascent) + 0.14);
+    expect(plans.descent.drips.length).toBeGreaterThanOrEqual(2);
     expect(plans.descent.splatters.length).toBe(0);
+    expect(plans.ascent.flatWashes.some((w) => w.p2.x > 1 && w.p2.y < 0.2)).toBe(true);
 
-    // 4. Collision: forceful dry-brush & splatters, ZERO flower tendrils
+    // 4. Collision: opposing edge-to-edge diagonal sweeps, dry-brush & splatters, ZERO flower tendrils
+    expect(plans.collision.flatWashes.length).toBeGreaterThanOrEqual(3);
     expect(plans.collision.dryBrushes.length).toBeGreaterThanOrEqual(4);
-    expect(plans.collision.splatters.length).toBeGreaterThan(60);
+    expect(plans.collision.splatters.length).toBeGreaterThan(100);
     expect(plans.collision.tendrils.length).toBe(0);
 
-    // 5. Embrace: centered nested heart, zero dry-brush, zero splatters, zero tendrils
+    // 5. Embrace: lush sweeping soak-stain folds & cradling wet ribbons, zero jagged dry-brush/splatters/tendrils
+    expect(plans.embrace.flatWashes.length).toBeGreaterThanOrEqual(2);
     expect(plans.embrace.tendrils.length).toBe(0);
     expect(plans.embrace.splatters.length).toBe(0);
     expect(plans.embrace.dryBrushes.length).toBe(0);
-    expect(plans.embrace.wetStrokes.length).toBeGreaterThanOrEqual(2);
+    expect(plans.embrace.drips.length).toBe(0);
 
-    // 6. Eruption: generous outward radial splatter, zero weeping tendrils
-    expect(plans.eruption.splatters.length).toBeGreaterThan(150);
+    // 6. Eruption: edge-bleeding radiating flat washes + generous joyful spray, zero weeping tendrils
+    expect(plans.eruption.flatWashes.length).toBeGreaterThanOrEqual(3);
+    expect(plans.eruption.splatters.length).toBeGreaterThan(200);
     expect(plans.eruption.tendrils.length).toBe(0);
 
-    // 7. Labyrinth: dense looping nervous filaments with zero dandelion halos
-    expect(plans.labyrinth.tendrils.length).toBeGreaterThanOrEqual(8);
+    // 7. Labyrinth: stormy washes + dense looping calligraphic/nervous filaments with zero dandelion halos
+    expect(plans.labyrinth.flatWashes.length).toBeGreaterThanOrEqual(2);
+    expect(plans.labyrinth.tendrils.length).toBeGreaterThanOrEqual(10);
     expect(plans.labyrinth.tendrils.every((t) => t.haloOpacity === 0)).toBe(true);
 
-    // 8. Constellation: separated crisp small floating points with minimum pairwise distance
+    // 8. Constellation: twilight nebula flat wash + separated luminous orbs
+    expect(plans.constellation.flatWashes.length).toBeGreaterThanOrEqual(2);
     expect(plans.constellation.blooms.length).toBeGreaterThanOrEqual(5);
     for (let i = 0; i < plans.constellation.blooms.length; i++) {
       for (let j = i + 1; j < plans.constellation.blooms.length; j++) {
@@ -384,10 +401,16 @@ describe('Artistic Director (v3): 12 distinct structural compositions & permissi
       }
     }
 
-    // 9. Fracture: crisp unpainted fissure dividing left & right halves + zero flower tendrils
+    // 9. Fracture: bold edge-bleeding left/right fields split cleanly by unpainted dry-paper fissure + drips
     expect(plans.fracture.fracture).toBeDefined();
+    expect(plans.fracture.flatWashes.length).toBeGreaterThanOrEqual(4);
     expect(plans.fracture.tendrils.length).toBe(0);
     expect(plans.fracture.dryBrushes.length).toBeGreaterThanOrEqual(2);
+    expect(plans.fracture.drips.length).toBeGreaterThanOrEqual(1);
+
+    // 10. Passage: overarching panoramic ground + edge-bleeding washes (NEVER just 3 floating dabs!)
+    expect(plans.passage.flatWashes.length).toBeGreaterThanOrEqual(3);
+    expect(plans.passage.flatWashes.some((w) => w.p0.x < 0 && w.p2.x > 1)).toBe(true);
   });
 
   it('separates compositionSeed (intention) from textureSeedOffset (water flow)', () => {
@@ -577,10 +600,10 @@ describe('Artistic Director (v3): 12 distinct structural compositions & permissi
         for (const stroke of plan.wetStrokes) {
           const pts = stroke.points;
           for (const p of pts) {
-            expect(p.x).toBeGreaterThanOrEqual(0.1);
-            expect(p.x).toBeLessThanOrEqual(0.9);
-            expect(p.y).toBeGreaterThanOrEqual(0.1);
-            expect(p.y).toBeLessThanOrEqual(0.9);
+            expect(p.x).toBeGreaterThanOrEqual(0.05);
+            expect(p.x).toBeLessThanOrEqual(0.95);
+            expect(p.y).toBeGreaterThanOrEqual(0.05);
+            expect(p.y).toBeLessThanOrEqual(0.95);
           }
           for (let i = 1; i < pts.length - 1; i++) {
             const v1x = pts[i].x - pts[i - 1].x;
@@ -613,12 +636,16 @@ describe('Artistic Director (v3): 12 distinct structural compositions & permissi
 
     const plan = buildCompositionPlan(legacy);
     expect(plan.regions.length).toBeGreaterThanOrEqual(1);
-    expect(plan.blooms.length).toBeGreaterThan(0);
+    expect(plan.blooms.length + plan.flatWashes.length).toBeGreaterThan(0);
     for (const b of plan.blooms) {
       expect(Number.isFinite(b.cx)).toBe(true);
       expect(Number.isFinite(b.cy)).toBe(true);
       expect(Number.isFinite(b.radiusX)).toBe(true);
       expect(Number.isFinite(b.radiusY)).toBe(true);
+    }
+    for (const w of plan.flatWashes) {
+      expect(Number.isFinite(w.p0.x)).toBe(true);
+      expect(Number.isFinite(w.p2.y)).toBe(true);
     }
   });
 });
@@ -896,5 +923,36 @@ describe('Cold-press cotton paper heightfield, granulation & capillary backrun p
     expect(dryRim.capillaryBoost).toBeGreaterThan(dryInterior.capillaryBoost * 4);
     expect(dryRim.thickness).toBeGreaterThan(dryInterior.thickness);
     expect(wetIntersectionRim.capillaryBoost).toBeLessThan(dryRim.capillaryBoost * 0.65);
+
+    // Lost-and-Found directional edge physics: crisp "found" side concentrates capillary rim far more than "lost" mist side
+    const foundEdge = evaluatePhysicalPigmentThickness({
+      role: 'focal',
+      rNorm: 0.9,
+      paperHeight: 0.5,
+      priorWetness: 0,
+      baseStrength: 0.9,
+      wetness: 0.72,
+      capillary: 0.75,
+      pigment: ultra,
+      granulationBias: 0.5,
+      angularVar: 1.0,
+      coreFactor: 0.2,
+      edgeAlignment: 0.8,
+    });
+    const lostEdge = evaluatePhysicalPigmentThickness({
+      role: 'focal',
+      rNorm: 0.9,
+      paperHeight: 0.5,
+      priorWetness: 0,
+      baseStrength: 0.9,
+      wetness: 0.72,
+      capillary: 0.75,
+      pigment: ultra,
+      granulationBias: 0.5,
+      angularVar: 1.0,
+      coreFactor: 0.2,
+      edgeAlignment: -0.8,
+    });
+    expect(foundEdge.capillaryBoost).toBeGreaterThan(lostEdge.capillaryBoost * 3.5);
   });
 });

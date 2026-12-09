@@ -64,13 +64,40 @@ export interface PaintedRegion {
  * Unpainted dry-paper fissure cutting cleanly across the canvas for the `fracture` composition.
  */
 export interface FractureLine {
-  readonly x0: number;        // Normalized 0..1 top point
+  readonly x0: number;
   readonly y0: number;
-  readonly x1: number;        // Normalized 0..1 bottom point
+  readonly x1: number;
   readonly y1: number;
-  readonly halfWidth: number; // Normalized rift half-width (~0.036..0.048)
+  readonly halfWidth: number;
   readonly jagPhase: number;
   readonly jagAmp: number;
+}
+
+/**
+ * Wide curved hake / Frankenthaler soak-stain wash ribbon rendered directly through the
+ * 6-band Kubelka-Munk optical buffer + cold-press PaperField. Supports edge-bleeding off
+ * canvas borders, hake bristle streaking, lost-and-found side edges, and dry paper-peak scumbling.
+ */
+export interface FlatWashSpec {
+  readonly id: number;
+  readonly regionId: string;
+  readonly emotion: EmotionId;
+  readonly pigmentId: PigmentId;
+  readonly p0: Point2D;           // Start point (may extend beyond 0..1 to bleed off paper edge!)
+  readonly p1: Point2D;           // Quadratic control point
+  readonly p2: Point2D;           // End point (may extend beyond 0..1)
+  readonly widthStart: number;    // Normalized to min(w, h)
+  readonly widthEnd: number;      // Normalized to min(w, h)
+  readonly opacity: number;       // Optical glaze strength
+  readonly wetness: number;       // 0..1 overall diffusion softness
+  readonly crispSide: -1 | 0 | 1; // Lost-and-found side: +1 crisp right edge, -1 crisp left edge, 0 soft both
+  readonly capillary: number;     // 0..1 edge darkening on crisp side & lift-off bead
+  readonly granulation: number;   // 0..1 paper-valley mineral settling
+  readonly scumble: number;       // 0..1 dry-wash peak catching (pigment kisses raised paper peaks!)
+  readonly bristleTexture: number;// 0..1 longitudinal Japanese hake bristle streaks
+  readonly startT: number;
+  readonly endT: number;
+  readonly seed: number;
 }
 
 export interface BloomSpec {
@@ -80,7 +107,7 @@ export interface BloomSpec {
   readonly emotion: EmotionId;
   readonly pigmentId: PigmentId;
   readonly arcPosition: number;
-  readonly cx: number;
+  readonly cx: number;            // May extend slightly outside 0..1 for natural edge-bleeding!
   readonly cy: number;
   readonly radiusX: number;
   readonly radiusY: number;
@@ -91,6 +118,8 @@ export interface BloomSpec {
   readonly wetness: number;
   readonly capillary: number;
   readonly granulation: number;
+  readonly crispEdgeAngle: number;// Radians direction of the crisp wet-on-dry "found" edge
+  readonly edgeAsymmetry: number; // 0..1 lost-and-found edge contrast (0 = uniform, 0.85 = dramatic lost/found)
   readonly startT: number;
   readonly endT: number;
   readonly seed: number;
@@ -108,6 +137,7 @@ export interface WetStrokeSpec {
   readonly widthNorm: number;
   readonly opacity: number;
   readonly wetness: number;
+  readonly calligraphic?: boolean; // Thick loaded entry -> swift turn -> delicate dry feibai exit
   readonly startT: number;
   readonly endT: number;
   readonly seed: number;
@@ -149,6 +179,26 @@ export interface TendrilSpec {
   readonly seed: number;
 }
 
+/**
+ * Translucent gravity watercolor drip trailing downward off a heavy wet pigment pool
+ * and terminating in a characteristic darker capillary tear-drop bead.
+ */
+export interface DripSpec {
+  readonly id: number;
+  readonly regionId: string;
+  readonly emotion: EmotionId;
+  readonly startX: number;
+  readonly startY: number;
+  readonly length: number;
+  readonly drift: number;
+  readonly widthNorm: number;
+  readonly color: RGB;
+  readonly opacity: number;
+  readonly startT: number;
+  readonly endT: number;
+  readonly seed: number;
+}
+
 export interface SplatterDot {
   readonly regionId: string;
   readonly x: number;
@@ -175,10 +225,12 @@ export interface CompositionPlan {
   readonly arc: readonly ArcPoint[];
   readonly regions: readonly PaintedRegion[];
   readonly fracture?: FractureLine;
+  readonly flatWashes: readonly FlatWashSpec[];
   readonly blooms: readonly BloomSpec[];
   readonly wetStrokes: readonly WetStrokeSpec[];
   readonly dryBrushes: readonly DryBrushSpec[];
   readonly tendrils: readonly TendrilSpec[];
+  readonly drips: readonly DripSpec[];
   readonly splatters: readonly SplatterDot[];
   readonly paperToothStrength: number;
 }
@@ -205,9 +257,6 @@ export const ALL_COMPOSITION_IDS: readonly CompositionId[] = [
 
 const VALID_COMPOSITIONS = new Set<string>(ALL_COMPOSITION_IDS);
 
-/**
- * Deterministic Mulberry32 PRNG for reproducible compositions & water flow variations.
- */
 export function createRng(seed: number): Rng {
   let state = (Math.floor(Number.isFinite(seed) ? seed : 1337) >>> 0) || 0x9e3779b9;
 
@@ -251,7 +300,7 @@ export function clamp(value: number, min: number, max: number, fallback = min): 
  * Uniformly translates (and only if needed, uniformly scales) a polyline so every point rests
  * inside [margin, 1 - margin] WITHOUT per-point axis clamping (preventing flat edges / L-kinks).
  */
-export function fitCurveWithinMargin(pts: readonly Point2D[], margin = 0.1): Point2D[] {
+export function fitCurveWithinMargin(pts: readonly Point2D[], margin = 0.08): Point2D[] {
   if (pts.length === 0) return [];
   let minX = Number.POSITIVE_INFINITY;
   let maxX = Number.NEGATIVE_INFINITY;
@@ -296,9 +345,7 @@ export function fitCurveWithinMargin(pts: readonly Point2D[], margin = 0.1): Poi
 }
 
 /**
- * Generates an irregular organic base polygon via recursive midpoint displacement
- * (Tyler Hobbs wet-watercolor polygon subdivision). Driven purely by textureRng so
- * `flow water again` refreshes organic silhouettes without shifting the artist's layout.
+ * Generates an irregular organic base polygon via recursive midpoint displacement.
  */
 export function generateOrganicPolygon(
   rng: Rng,
@@ -311,11 +358,11 @@ export function generateOrganicPolygon(
 
   for (let i = 0; i < baseSides; i++) {
     const angle = startAngle + (i / baseSides) * Math.PI * 2 + rng.range(-0.18, 0.18);
-    const radius = 0.78 + rng.range(0, 0.38);
+    const radius = 0.72 + rng.range(0, 0.48);
     pts.push({
       x: Math.cos(angle) * radius,
       y: Math.sin(angle) * radius,
-      variance: rng.range(0.55, 1.35),
+      variance: rng.range(0.55, 1.4),
     });
   }
 
@@ -480,16 +527,23 @@ function resolveMoments(
 ): ExperienceMoment[] {
   const rawMoments = (analysis as Partial<EmotionAnalysis>).moments;
   if (Array.isArray(rawMoments) && rawMoments.length > 0) {
-    const valid = rawMoments
-      .filter((m) => m && m.emotion in EMOTION_PALETTES)
-      .slice(0, 3);
+    const valid = rawMoments.filter((m) => m && m.emotion in EMOTION_PALETTES).slice(0, 3);
     if (valid.length > 0) {
-      const sum = valid.reduce((acc, m) => acc + (Number.isFinite(m.weight) && m.weight > 0 ? m.weight : 0.33), 0) || 1;
+      const sum =
+        valid.reduce(
+          (acc, m) => acc + (Number.isFinite(m.weight) && m.weight > 0 ? m.weight : 0.33),
+          0
+        ) || 1;
       return valid.map((m, idx) => ({
         ...m,
         id: m.id || `moment-${idx + 1}`,
         role: m.role || (idx === 0 ? 'dominant' : idx === 1 ? 'supporting' : 'accent'),
-        position: clamp(m.position, 0, 1, valid.length === 1 ? 0.5 : idx / Math.max(1, valid.length - 1)),
+        position: clamp(
+          m.position,
+          0,
+          1,
+          valid.length === 1 ? 0.5 : idx / Math.max(1, valid.length - 1)
+        ),
         weight: (Number.isFinite(m.weight) && m.weight > 0 ? m.weight : 0.33) / sum,
         intensity: clamp(m.intensity, 0.1, 1, 0.6),
         quote: m.quote || '',
@@ -497,10 +551,14 @@ function resolveMoments(
     }
   }
 
-  // Backward-compatible synthesis for v1/v2 EmotionAnalysis entries without `moments`
   const hasArcShift = arc.length >= 2 && arc[0].emotion !== arc[arc.length - 1].emotion;
-  const pickCount = emotions.length === 1 || emotions[0].weight > 0.78 ? 1 : Math.min(3, emotions.length);
-  const roles: readonly ('dominant' | 'supporting' | 'accent')[] = ['dominant', 'supporting', 'accent'];
+  const pickCount =
+    emotions.length === 1 || emotions[0].weight > 0.78 ? 1 : Math.min(3, emotions.length);
+  const roles: readonly ('dominant' | 'supporting' | 'accent')[] = [
+    'dominant',
+    'supporting',
+    'accent',
+  ];
 
   if (hasArcShift && pickCount >= 2) {
     const startEmo = arc[0].emotion;
@@ -558,8 +616,6 @@ function resolveCompositionId(
   if (suggested && VALID_COMPOSITIONS.has(suggested)) {
     return suggested;
   }
-
-  // Sensible artistic fallback for legacy entries without suggestedComposition
   if (relationship === 'chronological-shift') return 'passage';
   const primary = analysis.primary;
   if (primary === 'calm') {
@@ -576,15 +632,11 @@ function resolveCompositionId(
   return 'ascent';
 }
 
-/**
- * Selects a distinct pigment for a moment based on its emotion, state, and role.
- */
 function chooseMomentPigment(
   moment: ExperienceMoment,
   role: 'dominant' | 'supporting' | 'accent',
   compRng: Rng
 ): PigmentId {
-  // Experiential state overrides for richer honesty (e.g. fatigue uses deep quiet indigo/slate, NOT irritation red!)
   if (moment.motif === 'work-rhythm') {
     return moment.emotion === 'frustration' ? 'burnt_sienna' : 'yellow_ochre';
   }
@@ -615,9 +667,34 @@ function chooseMomentPigment(
 }
 
 /**
- * Generates an honest, poetic, dash-free visual rationale linking the painted form & pigment
- * to the user's lived experience (shown when inspecting a spotlighted region!).
+ * Selects a deeper mineral chiaroscuro anchor pigment harmonized with the moment's emotion
+ * so every fine-art composition carries rich four-stop value contrast (light -> mid -> deep dark).
  */
+function chooseDeepChiaroscuroPigment(emotion: EmotionId): PigmentId {
+  switch (emotion) {
+    case 'melancholy':
+      return 'natural_indigo';
+    case 'anxiety':
+      return 'paynes_slate';
+    case 'frustration':
+      return 'oxblood_crimson';
+    case 'excitement':
+      return 'ruby_alizarin';
+    case 'joy':
+      return 'quinacridone_gold';
+    case 'gratitude':
+      return 'venetian_terracotta';
+    case 'calm':
+      return 'viridian_sage';
+    case 'hope':
+      return 'cobalt_teal';
+    case 'nostalgia':
+      return 'sepia_umber';
+    case 'wonder':
+      return 'twilight_ultramarine';
+  }
+}
+
 function buildVisualRationale(
   compositionId: CompositionId,
   moment: ExperienceMoment,
@@ -627,57 +704,57 @@ function buildVisualRationale(
   if (moment.motif) {
     switch (moment.motif) {
       case 'work-rhythm':
-        return `Repeated, evenly paced ${pigmentName} brushstrokes carry the steady rhythm of your sustained work.`;
+        return `Sweeping ${pigmentName} washes layered with rhythmic calligraphic marks carry the steady cadence of your sustained work.`;
       case 'family-warmth':
-        return `Softly nested ${pigmentName} washes gather close around a warm center to hold the feeling of family and belonging.`;
+        return `Broad, warm ${pigmentName} soak-stain folds gather around a glowing hearth center to hold the closeness of home and family.`;
       case 'reading-solitude':
-        return `Concentric translucent ${pigmentName} layers open quietly into untouched paper to echo peaceful hours spent with yourself.`;
+        return `Translucent ${pigmentName} glazes open outward into generous breathing paper to mirror quiet hours spent in good company with yourself.`;
       case 'missing-someone':
-        return `Two separated ${pigmentName} forms rest across wide empty paper, holding both presence and the quiet space left by absence.`;
+        return `Deep ${pigmentName} pools rest across open cotton space from a pale distant echo, holding both presence and the silence of absence.`;
       case 'decision-fork':
-        return `Two diverging ${pigmentName} washes split gently from a shared point to mirror standing between open paths.`;
+        return `Two sweeping ${pigmentName} currents part cleanly from a shared center to echo standing between open paths.`;
       case 'love-intertwine':
-        return `Paired translucent ${pigmentName} ribbons weave softly wet-into-wet to reflect closeness and shared warmth.`;
+        return `Layered ${pigmentName} washes and curving sable ribbons weave softly wet-into-wet to hold closeness and shared warmth.`;
       case 'interrupted-effort':
-        return `A sweeping ${pigmentName} stroke pauses abruptly at a clean dry break where momentum was pulled away.`;
+        return `A bold sweeping ${pigmentName} brush movement breaks cleanly across dry paper tooth where momentum was cut short.`;
       case 'recovery-return':
-        return `A tender ${pigmentName} glaze blooms softly back into pale space as steadiness begins to return.`;
+        return `Warm translucent ${pigmentName} light blooms back across pale mist as steadiness returns to the sheet.`;
       case 'uncertainty-mist':
-        return `Soft, edgeless ${pigmentName} washes dissolve gently into the rag paper where things still feel open and unfinished.`;
+        return `Wide, lost-edged ${pigmentName} veils dissolve seamlessly into cotton paper where the day still feels open and unfinished.`;
       case 'achievement-light':
-        return `A clear, luminous pool of ${pigmentName} glows in the upper light to mark what you carried across the finish line.`;
+        return `A radiant ${pigmentName} glaze spills across the upper light of the sheet to honor what you carried across the finish line.`;
     }
   }
 
   if (relationship === 'coexisting-tension') {
-    return `${pigmentName} holds its own distinct territory on the sheet so this feeling stays whole alongside the tension beside it.`;
+    return `${pigmentName} commands its own sweeping territory on the sheet so this feeling stays whole beside the tension across from it.`;
   }
 
   switch (compositionId) {
     case 'stillness':
-      return `A whisper-pale veil of ${pigmentName} leaves most of the cotton paper untouched so the sheet can rest in quiet stillness.`;
+      return `Broad, whisper-pale horizontal veils of ${pigmentName} stretch quietly across open cotton paper in luminous rest.`;
     case 'horizon':
-      return `Long, unhurried horizontal bands of ${pigmentName} settle gently under an open sky of bare paper.`;
+      return `Edge-to-edge horizontal ${pigmentName} hake washes settle beneath a wide glowing sky of bare rag paper.`;
     case 'ascent':
-      return `Upward sweeping ${pigmentName} washes lift diagonally from the ground toward brighter open space.`;
+      return `Sweeping diagonal ${pigmentName} washes and calligraphic lifts surge upward from grounded shadow toward upper-right light.`;
     case 'descent':
-      return `Heavy ${pigmentName} pigment settles low along the paper with soft gravity trails falling gently downward.`;
+      return `Heavy mineral ${pigmentName} glazes pool across the lower paper with translucent gravity runs falling through quiet mist.`;
     case 'collision':
-      return `Forceful opposing ${pigmentName} washes and dry-brush sweeps meet at a sharp seam where pressure collides.`;
+      return `Forceful opposing ${pigmentName} slashes, scumbled dry-brush drags, and flung spray meet along a sharp kinetic seam.`;
     case 'embrace':
-      return `Nested ${pigmentName} washes and curved cradling strokes wrap gently around a warm, protected heart.`;
+      return `Expansive curving ${pigmentName} soak-stain folds wrap softly around a warm, protected center.`;
     case 'solitude':
-      return `A single quiet island of ${pigmentName} rests inside wide untouched cotton paper with room to breathe.`;
+      return `A gossamer atmospheric veil frames a deeply glazed ${pigmentName} center and calligraphic line inside generous quiet paper.`;
     case 'eruption':
-      return `Vibrant ${pigmentName} bursts outward from a dense core with lively arcs and radiant pigment spray.`;
+      return `Luminous ${pigmentName} washes burst outward across the sheet with sweeping sable arcs and radiant pigment spray.`;
     case 'labyrinth':
-      return `Tight overlapping ${pigmentName} eddies and fine looping filaments hold the tangled loop of restless thoughts.`;
+      return `Layered stormy ${pigmentName} eddies entangle with swift looping calligraphic currents and tense dry-brush grain.`;
     case 'passage':
-      return `${pigmentName} marks this stage of your day along the left to right passage across the sheet.`;
+      return `Sweeping ${pigmentName} glazes carry this chapter of your day seamlessly across the panoramic left to right flow.`;
     case 'constellation':
-      return `Suspended points of ${pigmentName} float apart across open sky like small moments of clarity and awe.`;
+      return `A twilight ${pigmentName} nebula veil suspends luminous mineral orbs and starry mist across wide nocturnal space.`;
     case 'fracture':
-      return `Granulated ${pigmentName} pulls sharply away from a clean dry-paper tear where continuity snapped.`;
+      return `Deeply layered ${pigmentName} washes pull sharply away from a stark dry-paper fissure lined with dark capillary edges.`;
   }
 }
 
@@ -689,9 +766,9 @@ interface Territory {
 }
 
 /**
- * Assigns explicit spatial territories to the 1..3 moments based on compositionId & relationship.
- * Guarantees chronological ordering for `chronological-shift` and non-overlapping spatial
- * polarity for `coexisting-tension` (NEVER averages competing feelings into one centered blob!).
+ * Assigns generous, sculptural spatial territories to the 1..3 moments.
+ * Regions command the sheet like real museum paintings while staying cleanly distinct
+ * for hit-testing, chronological reversal, and coexisting-tension polarity!
  */
 function assignMomentTerritories(
   compositionId: CompositionId,
@@ -701,35 +778,76 @@ function assignMomentTerritories(
 ): Territory[] {
   const n = moments.length;
 
-  // Special handling for simultaneous conflicting emotions: preserve distinct territories at full honesty!
-  if (relationship === 'coexisting-tension' && n >= 2 && compositionId !== 'passage' && compositionId !== 'fracture' && compositionId !== 'collision') {
-    const hasHighSignificance = moments.some((m) => m.motif === 'achievement-light' || m.state === 'pride') &&
-      moments.some((m) => m.state === 'grief' || m.motif === 'missing-someone' || m.emotion === 'melancholy');
+  // Simultaneous conflicting emotions: commanding opposing/vertical territories at full strength!
+  if (
+    relationship === 'coexisting-tension' &&
+    n >= 2 &&
+    compositionId !== 'passage' &&
+    compositionId !== 'fracture' &&
+    compositionId !== 'collision'
+  ) {
+    const hasHighSignificance =
+      moments.some((m) => m.motif === 'achievement-light' || m.state === 'pride') &&
+      moments.some(
+        (m) => m.state === 'grief' || m.motif === 'missing-someone' || m.emotion === 'melancholy'
+      );
 
     if (hasHighSignificance) {
-      // e.g. Graduation + missing father: radiant upper light vs deep heavy lower anchor!
+      // Graduation + missing father: radiant upper golden sweep vs monumental lower indigo abyss!
       return moments.map((m, idx) => {
-        const isBright = m.emotion === 'joy' || m.emotion === 'hope' || m.emotion === 'excitement' || m.state === 'pride' || m.motif === 'achievement-light';
+        const isBright =
+          m.emotion === 'joy' ||
+          m.emotion === 'hope' ||
+          m.emotion === 'excitement' ||
+          m.state === 'pride' ||
+          m.motif === 'achievement-light';
         if (isBright) {
-          return { cx: 0.54 + compRng.range(-0.06, 0.06), cy: 0.27 + compRng.range(-0.03, 0.03), rx: 0.24, ry: 0.16 };
+          return {
+            cx: 0.56 + compRng.range(-0.05, 0.05),
+            cy: 0.25 + compRng.range(-0.03, 0.03),
+            rx: 0.36,
+            ry: 0.2,
+          };
         }
         if (idx <= 1) {
-          return { cx: 0.44 + compRng.range(-0.06, 0.06), cy: 0.72 + compRng.range(-0.03, 0.03), rx: 0.26, ry: 0.16 };
+          return {
+            cx: 0.44 + compRng.range(-0.05, 0.05),
+            cy: 0.74 + compRng.range(-0.03, 0.03),
+            rx: 0.4,
+            ry: 0.22,
+          };
         }
-        return { cx: 0.76, cy: 0.52, rx: 0.14, ry: 0.12 };
+        return { cx: 0.78, cy: 0.52, rx: 0.18, ry: 0.16 };
       });
     }
 
-    // Other coexisting tensions (e.g. exhausted + relaxed): distinct left/lower heavy anchor vs right/open easing wash
+    // Exhausted + relaxed or dual tension: bold left/lower heavy anchor vs expansive right opening field
     return moments.map((m, idx) => {
-      const isHeavy = m.state === 'fatigue' || m.state === 'grief' || m.state === 'tension' || m.state === 'overwhelm' || m.emotion === 'anxiety' || m.emotion === 'melancholy' || m.emotion === 'frustration';
+      const isHeavy =
+        m.state === 'fatigue' ||
+        m.state === 'grief' ||
+        m.state === 'tension' ||
+        m.state === 'overwhelm' ||
+        m.emotion === 'anxiety' ||
+        m.emotion === 'melancholy' ||
+        m.emotion === 'frustration';
       if (isHeavy) {
-        return { cx: 0.34 + compRng.range(-0.04, 0.04), cy: 0.62 + compRng.range(-0.04, 0.04), rx: 0.2, ry: 0.17 };
+        return {
+          cx: 0.32 + compRng.range(-0.04, 0.04),
+          cy: 0.62 + compRng.range(-0.04, 0.04),
+          rx: 0.28,
+          ry: 0.24,
+        };
       }
       if (idx <= 1) {
-        return { cx: 0.68 + compRng.range(-0.04, 0.04), cy: 0.48 + compRng.range(-0.04, 0.04), rx: 0.22, ry: 0.17 };
+        return {
+          cx: 0.7 + compRng.range(-0.04, 0.04),
+          cy: 0.46 + compRng.range(-0.04, 0.04),
+          rx: 0.3,
+          ry: 0.24,
+        };
       }
-      return { cx: 0.52, cy: 0.3, rx: 0.15, ry: 0.12 };
+      return { cx: 0.52, cy: 0.28, rx: 0.2, ry: 0.16 };
     });
   }
 
@@ -737,42 +855,42 @@ function assignMomentTerritories(
     case 'stillness':
       return moments.map((_, idx) =>
         idx === 0
-          ? { cx: 0.48 + compRng.range(-0.06, 0.06), cy: 0.54 + compRng.range(-0.04, 0.04), rx: 0.18, ry: 0.13 }
-          : { cx: 0.62 + compRng.range(-0.05, 0.05), cy: 0.48 + compRng.range(-0.04, 0.04), rx: 0.13, ry: 0.1 }
+          ? { cx: 0.5 + compRng.range(-0.05, 0.05), cy: 0.54 + compRng.range(-0.03, 0.03), rx: 0.36, ry: 0.15 }
+          : { cx: 0.56 + compRng.range(-0.04, 0.04), cy: 0.44 + compRng.range(-0.03, 0.03), rx: 0.28, ry: 0.12 }
       );
 
     case 'solitude':
       return moments.map((m, idx) => {
         if (m.motif === 'missing-someone' && idx === 1) {
-          return { cx: 0.74 + compRng.range(-0.04, 0.04), cy: 0.36 + compRng.range(-0.04, 0.04), rx: 0.11, ry: 0.1 };
+          return { cx: 0.78 + compRng.range(-0.04, 0.04), cy: 0.32 + compRng.range(-0.04, 0.04), rx: 0.18, ry: 0.15 };
         }
         if (idx === 0) {
-          const side = compRng.chance(0.5) ? 0.38 : 0.6;
-          return { cx: side + compRng.range(-0.04, 0.04), cy: 0.56 + compRng.range(-0.04, 0.04), rx: 0.15, ry: 0.14 };
+          const side = compRng.chance(0.55) ? 0.36 : 0.62;
+          return { cx: side + compRng.range(-0.04, 0.04), cy: 0.58 + compRng.range(-0.04, 0.04), rx: 0.26, ry: 0.22 };
         }
-        return { cx: 0.68 + compRng.range(-0.05, 0.05), cy: 0.4 + compRng.range(-0.05, 0.05), rx: 0.11, ry: 0.1 };
+        return { cx: 0.72 + compRng.range(-0.05, 0.05), cy: 0.36 + compRng.range(-0.05, 0.05), rx: 0.18, ry: 0.15 };
       });
 
     case 'horizon':
       return moments.map((_, idx) => {
-        const yBands = [0.64, 0.73, 0.56];
-        const xOffsets = [0.5, 0.44, 0.58];
+        const yBands = [0.64, 0.76, 0.5];
+        const xOffsets = [0.5, 0.46, 0.54];
         return {
-          cx: xOffsets[idx % 3] + compRng.range(-0.04, 0.04),
+          cx: xOffsets[idx % 3] + compRng.range(-0.03, 0.03),
           cy: yBands[idx % 3] + compRng.range(-0.02, 0.02),
-          rx: 0.36,
-          ry: 0.09,
+          rx: 0.46,
+          ry: 0.12,
         };
       });
 
     case 'descent':
       return moments.map((_, idx) => {
-        const xs = n === 1 ? [0.46] : n === 2 ? [0.34, 0.66] : [0.24, 0.52, 0.76];
+        const xs = n === 1 ? [0.48] : n === 2 ? [0.32, 0.68] : [0.22, 0.52, 0.78];
         return {
           cx: xs[idx] + compRng.range(-0.04, 0.04),
-          cy: 0.74 + compRng.range(-0.04, 0.05),
-          rx: 0.2,
-          ry: 0.14,
+          cy: 0.76 + compRng.range(-0.04, 0.04),
+          rx: 0.3,
+          ry: 0.2,
         };
       });
 
@@ -780,36 +898,36 @@ function assignMomentTerritories(
       return moments.map((_, idx) => {
         const u = n === 1 ? 0.52 : idx / (n - 1);
         return {
-          cx: 0.22 + u * 0.56 + compRng.range(-0.03, 0.03),
-          cy: 0.74 - u * 0.48 + compRng.range(-0.03, 0.03),
-          rx: 0.2,
-          ry: 0.16,
+          cx: 0.2 + u * 0.6 + compRng.range(-0.03, 0.03),
+          cy: 0.76 - u * 0.52 + compRng.range(-0.03, 0.03),
+          rx: 0.28,
+          ry: 0.22,
         };
       });
 
     case 'embrace':
       return moments.map((_, idx) => {
-        if (idx === 0) return { cx: 0.5, cy: 0.52, rx: 0.24, ry: 0.22 };
-        if (idx === 1) return { cx: 0.5 + compRng.range(-0.04, 0.04), cy: 0.52 + compRng.range(-0.03, 0.03), rx: 0.15, ry: 0.14 };
-        return { cx: 0.5 + compRng.range(-0.05, 0.05), cy: 0.48 + compRng.range(-0.04, 0.04), rx: 0.1, ry: 0.1 };
+        if (idx === 0) return { cx: 0.49, cy: 0.53, rx: 0.34, ry: 0.3 };
+        if (idx === 1) return { cx: 0.52 + compRng.range(-0.04, 0.04), cy: 0.5 + compRng.range(-0.03, 0.03), rx: 0.2, ry: 0.18 };
+        return { cx: 0.48, cy: 0.48, rx: 0.14, ry: 0.13 };
       });
 
     case 'collision':
       return moments.map((_, idx) => {
-        if (idx === 0) return { cx: 0.31 + compRng.range(-0.03, 0.03), cy: 0.4 + compRng.range(-0.04, 0.04), rx: 0.22, ry: 0.18 };
-        if (idx === 1) return { cx: 0.69 + compRng.range(-0.03, 0.03), cy: 0.6 + compRng.range(-0.04, 0.04), rx: 0.22, ry: 0.18 };
-        return { cx: 0.5, cy: 0.5, rx: 0.14, ry: 0.14 };
+        if (idx === 0) return { cx: 0.28 + compRng.range(-0.03, 0.03), cy: 0.38 + compRng.range(-0.04, 0.04), rx: 0.32, ry: 0.25 };
+        if (idx === 1) return { cx: 0.72 + compRng.range(-0.03, 0.03), cy: 0.62 + compRng.range(-0.04, 0.04), rx: 0.32, ry: 0.25 };
+        return { cx: 0.5, cy: 0.5, rx: 0.2, ry: 0.18 };
       });
 
     case 'eruption':
       return moments.map((_, idx) => {
-        if (idx === 0) return { cx: 0.49 + compRng.range(-0.04, 0.04), cy: 0.5 + compRng.range(-0.04, 0.04), rx: 0.22, ry: 0.2 };
-        const angle = idx === 1 ? -0.65 : 2.4;
+        if (idx === 0) return { cx: 0.48 + compRng.range(-0.04, 0.04), cy: 0.5 + compRng.range(-0.04, 0.04), rx: 0.32, ry: 0.28 };
+        const angle = idx === 1 ? -0.58 : 2.5;
         return {
-          cx: clamp(0.5 + Math.cos(angle) * 0.24, 0.2, 0.8),
-          cy: clamp(0.5 + Math.sin(angle) * 0.2, 0.22, 0.78),
-          rx: 0.18,
-          ry: 0.15,
+          cx: clamp(0.5 + Math.cos(angle) * 0.28, 0.2, 0.82),
+          cy: clamp(0.5 + Math.sin(angle) * 0.22, 0.22, 0.78),
+          rx: 0.24,
+          ry: 0.2,
         };
       });
 
@@ -817,15 +935,15 @@ function assignMomentTerritories(
       return moments.map((_, idx) => {
         const offsets = [
           { dx: 0, dy: 0 },
-          { dx: -0.09, dy: 0.07 },
-          { dx: 0.09, dy: -0.06 },
+          { dx: -0.14, dy: 0.09 },
+          { dx: 0.14, dy: -0.08 },
         ];
         const o = offsets[idx % 3];
         return {
           cx: 0.49 + o.dx + compRng.range(-0.02, 0.02),
           cy: 0.5 + o.dy + compRng.range(-0.02, 0.02),
-          rx: 0.18,
-          ry: 0.17,
+          rx: 0.26,
+          ry: 0.24,
         };
       });
 
@@ -835,22 +953,23 @@ function assignMomentTerritories(
           n === 1
             ? [{ cx: 0.5, cy: 0.46 }]
             : n === 2
-              ? [{ cx: 0.34, cy: 0.54 }, { cx: 0.68, cy: 0.36 }]
-              : [{ cx: 0.24, cy: 0.58 }, { cx: 0.52, cy: 0.34 }, { cx: 0.78, cy: 0.52 }];
+              ? [{ cx: 0.32, cy: 0.56 }, { cx: 0.7, cy: 0.34 }]
+              : [{ cx: 0.22, cy: 0.6 }, { cx: 0.52, cy: 0.34 }, { cx: 0.78, cy: 0.52 }];
         const s = slots[idx];
-        return { cx: s.cx, cy: s.cy, rx: 0.2, ry: 0.18 };
+        return { cx: s.cx, cy: s.cy, rx: 0.24, ry: 0.22 };
       });
 
     case 'fracture':
       return moments.map((_, idx) => {
-        if (idx === 0) return { cx: 0.28, cy: 0.52, rx: 0.18, ry: 0.22 };
-        if (idx === 1) return { cx: 0.73, cy: 0.48, rx: 0.18, ry: 0.22 };
-        return { cx: 0.26, cy: 0.28, rx: 0.13, ry: 0.13 };
+        if (idx === 0) return { cx: 0.24, cy: 0.52, rx: 0.24, ry: 0.32 };
+        if (idx === 1) return { cx: 0.76, cy: 0.48, rx: 0.24, ry: 0.32 };
+        return { cx: 0.24, cy: 0.28, rx: 0.18, ry: 0.18 };
       });
 
     case 'passage':
     default: {
-      // Strict chronological left -> center -> right mapping based on moment.position!
+      // Sweeping panoramic 3-act narrative (Frankenthaler / Zao Wou-Ki):
+      // Territories interlock seamlessly left -> center -> right with diagonal visual flow!
       const sorted = [...moments].sort((a, b) => a.position - b.position);
       const posMap = new Map<string, Territory>();
       sorted.forEach((m, idx) => {
@@ -859,32 +978,42 @@ function assignMomentTerritories(
             ? 0.5
             : sorted.length === 2
               ? idx === 0
-                ? 0.27
-                : 0.73
+                ? 0.24
+                : 0.76
               : idx === 0
-                ? 0.22
+                ? 0.2
                 : idx === 1
-                  ? 0.51
-                  : 0.79;
-        // Rest slightly lower-mid so upper sky of the cotton paper breathes generously!
-        const isLightEnding = m.emotion === 'hope' || m.emotion === 'joy' || m.emotion === 'calm' || m.motif === 'family-warmth';
-        const isHeavyMid = m.state === 'fatigue' || m.state === 'grief' || m.emotion === 'melancholy';
-        const slotY = isHeavyMid ? 0.64 : isLightEnding && idx === sorted.length - 1 ? 0.56 : 0.58;
+                  ? 0.5
+                  : 0.8;
+        // Organic diagonal / wave cadence across height so it NEVER looks like 3 blobs on a flat horizontal ruler!
+        const isLight =
+          m.emotion === 'hope' ||
+          m.emotion === 'joy' ||
+          m.emotion === 'calm' ||
+          m.motif === 'family-warmth';
+        const isHeavy =
+          m.state === 'fatigue' ||
+          m.state === 'grief' ||
+          m.emotion === 'melancholy' ||
+          m.emotion === 'anxiety';
+        let slotY = 0.54;
+        if (sorted.length === 3) {
+          slotY = idx === 0 ? 0.56 : idx === 1 ? (isHeavy ? 0.64 : 0.52) : isLight ? 0.42 : 0.58;
+        } else if (sorted.length === 2) {
+          slotY = idx === 0 ? (isHeavy ? 0.62 : 0.46) : isLight ? 0.4 : 0.64;
+        }
         posMap.set(m.id, {
           cx: slotX + compRng.range(-0.025, 0.025),
           cy: slotY + compRng.range(-0.03, 0.03),
-          rx: sorted.length === 3 ? 0.15 : 0.21,
-          ry: 0.17,
+          rx: sorted.length === 3 ? 0.22 : 0.28,
+          ry: 0.26,
         });
       });
-      return moments.map((m) => posMap.get(m.id) ?? { cx: 0.5, cy: 0.55, rx: 0.18, ry: 0.16 });
+      return moments.map((m) => posMap.get(m.id) ?? { cx: 0.5, cy: 0.54, rx: 0.24, ry: 0.24 });
     }
   }
 }
 
-/**
- * Generates clean, curved, kink-free sable brushstrokes inside safe sheet bounds.
- */
 function makeSmoothCurveStroke(
   id: number,
   regionId: string,
@@ -903,12 +1032,13 @@ function makeSmoothCurveStroke(
   wetness: number,
   startT: number,
   endT: number,
-  texRng: Rng
+  texRng: Rng,
+  calligraphic = false
 ): WetStrokeSpec {
   const curveBend = arcSpan * bendRatio;
   const sWave = arcSpan * sWaveRatio;
   const rawPts: Point2D[] = [];
-  const segs = 8;
+  const segs = 10;
   for (let s = 0; s <= segs; s++) {
     const u = s / segs;
     const along = (u - 0.5) * arcSpan;
@@ -923,12 +1053,13 @@ function makeSmoothCurveStroke(
     regionId,
     emotion,
     arcPosition,
-    points: fitCurveWithinMargin(rawPts, 0.11),
+    points: fitCurveWithinMargin(rawPts, 0.06),
     color,
     bleedColor,
     widthNorm,
     opacity,
     wetness,
+    calligraphic,
     startT,
     endT,
     seed: texRng.int(1, 1_000_000),
@@ -936,10 +1067,13 @@ function makeSmoothCurveStroke(
 }
 
 /**
- * The Intermediate Artistic Director:
- * Translates an EmotionAnalysis into a deliberate, structurally distinct CompositionPlan
- * across 12 iconic compositions, 1..3 explorable PaintedRegions, abstract life motifs,
- * and clean separation of `compositionSeed` (intention) vs `textureSeedOffset` (water flow).
+ * The v4 Fine-Art Artistic Director:
+ * Orchestrates museum-grade abstract watercolor compositions inspired by Zao Wou-Ki,
+ * Helen Frankenthaler, J.M.W. Turner, Joan Mitchell, Georgia O'Keeffe, and Wu Guanzhong.
+ * Features monumental edge-bleeding soak-stain fields, lost-and-found directional edges,
+ * four-stop chiaroscuro value depth, hake flat washes, calligraphic strokes, scumbled dry
+ * paper-peak drags, and translucent gravity drips — while preserving strict 1..3 region
+ * spotlighting and unmistakable 12-composition grayscale diversity!
  */
 export function directComposition(
   analysis: EmotionAnalysis,
@@ -960,15 +1094,11 @@ export function directComposition(
   );
   const textureSeed = (compositionSeed ^ Math.imul(textureOffset + 1, 2654435761)) >>> 0;
 
-  // CRITICAL SEPARATION:
-  // compRng controls artistic structure, region centers, mark layout, pigments, timing.
-  // texRng controls ONLY water flow jitter, organic polygon vertices, granulation & splatter scatter.
   const compRng = createRng(compositionSeed);
   const texRng = createRng(textureSeed);
 
   const territories = assignMomentTerritories(compositionId, moments, relationship, compRng);
 
-  // Order animation entry chronologically for passage/ascent, or by role (dominant -> accent) otherwise
   const animOrderIndices = moments.map((_, idx) => idx);
   if (compositionId === 'passage' || relationship === 'chronological-shift') {
     animOrderIndices.sort((a, b) => moments[a].position - moments[b].position);
@@ -977,17 +1107,16 @@ export function directComposition(
   const slotTiming = new Map<number, { startT: number; endT: number }>();
   const mCount = moments.length;
   animOrderIndices.forEach((origIdx, orderPos) => {
-    const startT = mCount === 1 ? 0.04 : 0.04 + orderPos * (0.56 / mCount);
-    const endT = Math.min(0.92, startT + (mCount === 1 ? 0.8 : 0.44));
+    const startT = mCount === 1 ? 0.03 : 0.03 + orderPos * (0.54 / mCount);
+    const endT = Math.min(0.94, startT + (mCount === 1 ? 0.84 : 0.46));
     slotTiming.set(origIdx, { startT, endT });
   });
 
-  // Build the 1..3 PaintedRegions
   const regions: PaintedRegion[] = moments.map((moment, idx) => {
     const pigmentId = chooseMomentPigment(moment, moment.role, compRng);
     const pigment = getPigment(pigmentId);
     const territory = territories[idx];
-    const timing = slotTiming.get(idx) ?? { startT: 0.05, endT: 0.85 };
+    const timing = slotTiming.get(idx) ?? { startT: 0.04, endT: 0.88 };
     return {
       id: `region-${idx + 1}`,
       momentId: moment.id,
@@ -1012,30 +1141,75 @@ export function directComposition(
     };
   });
 
-  // Optional crisp dry-paper rift for `fracture`
   const fracture: FractureLine | undefined =
     compositionId === 'fracture'
       ? {
-          x0: 0.55 + compRng.range(-0.05, 0.05),
+          x0: 0.56 + compRng.range(-0.04, 0.04),
           y0: 0.0,
-          x1: 0.45 + compRng.range(-0.05, 0.05),
+          x1: 0.44 + compRng.range(-0.04, 0.04),
           y1: 1.0,
-          halfWidth: 0.042,
+          halfWidth: 0.044,
           jagPhase: texRng.range(0, Math.PI * 2),
-          jagAmp: 0.014,
+          jagAmp: 0.018,
         }
       : undefined;
 
+  const flatWashes: FlatWashSpec[] = [];
   const blooms: BloomSpec[] = [];
   const wetStrokes: WetStrokeSpec[] = [];
   const dryBrushes: DryBrushSpec[] = [];
   const tendrils: TendrilSpec[] = [];
+  const drips: DripSpec[] = [];
   const splatters: SplatterDot[] = [];
 
+  let washId = 0;
   let bloomId = 0;
   let wetId = 0;
   let dryId = 0;
   let tendrilId = 0;
+  let dripId = 0;
+
+  const pushFlatWash = (
+    region: PaintedRegion,
+    pigmentId: PigmentId,
+    p0: Point2D,
+    p1: Point2D,
+    p2: Point2D,
+    widthStart: number,
+    widthEnd: number,
+    opacity: number,
+    wetness: number,
+    crispSide: -1 | 0 | 1,
+    capillary: number,
+    granulation: number,
+    scumble: number,
+    bristleTexture: number,
+    localDelay: number
+  ): void => {
+    const startT = clamp(region.startT + localDelay * (region.endT - region.startT) * 0.45, 0, 0.72);
+    const endT = clamp(startT + 0.28, startT + 0.1, 0.94);
+    flatWashes.push({
+      id: washId++,
+      regionId: region.id,
+      emotion: region.emotion,
+      pigmentId,
+      p0,
+      p1,
+      p2,
+      widthStart: Math.max(0.04, widthStart),
+      widthEnd: Math.max(0.04, widthEnd),
+      opacity: clamp(opacity, 0.08, 0.96),
+      wetness: clamp(wetness, 0.2, 0.98),
+      crispSide,
+      capillary: clamp(capillary, 0.04, 0.98),
+      granulation: clamp(granulation, 0.1, 0.98),
+      scumble: clamp(scumble, 0, 0.92),
+      bristleTexture: clamp(bristleTexture, 0, 1),
+      startT,
+      endT,
+      seed: texRng.int(1, 1_000_000),
+    });
+  };
 
   const pushBloom = (
     region: PaintedRegion,
@@ -1051,11 +1225,14 @@ export function directComposition(
     capillary: number,
     granulation: number,
     localDelay: number,
+    crispEdgeAngle?: number,
+    edgeAsymmetry = 0.62,
     baseSides = 10
   ): void => {
     const pigment = getPigment(pigmentId);
     const startT = clamp(region.startT + localDelay * (region.endT - region.startT) * 0.5, 0, 0.78);
-    const endT = clamp(startT + 0.24, startT + 0.08, 0.94);
+    const endT = clamp(startT + 0.25, startT + 0.08, 0.94);
+    const edgeAng = crispEdgeAngle ?? compRng.range(-Math.PI, Math.PI);
     blooms.push({
       id: bloomId++,
       regionId: region.id,
@@ -1063,21 +1240,51 @@ export function directComposition(
       emotion: region.emotion,
       pigmentId,
       arcPosition: moments.find((m) => m.id === region.momentId)?.position ?? 0.5,
-      cx: clamp(cx, 0.08, 0.92),
-      cy: clamp(cy, 0.08, 0.92),
+      cx: clamp(cx, -0.22, 1.22),
+      cy: clamp(cy, -0.22, 1.22),
       radiusX: Math.max(0.025, radiusX),
       radiusY: Math.max(0.025, radiusY),
       rotation,
       color: pigment.previewRgb,
       coreColor: concentratePigment(pigment.previewRgb, 0.22),
-      opacity: clamp(opacity, 0.12, 0.95),
-      wetness: clamp(wetness, 0.25, 0.98),
+      opacity: clamp(opacity, 0.12, 0.96),
+      wetness: clamp(wetness, 0.22, 0.98),
       capillary: clamp(capillary, 0.05, 0.98),
       granulation: clamp(granulation, 0.1, 0.98),
+      crispEdgeAngle: edgeAng,
+      edgeAsymmetry: clamp(edgeAsymmetry, 0, 0.92),
       startT,
       endT,
       seed: texRng.int(1, 1_000_000),
-      vertices: generateOrganicPolygon(texRng, baseSides, 4, 0.26),
+      vertices: generateOrganicPolygon(texRng, baseSides, 4, 0.28),
+    });
+  };
+
+  const pushDrip = (
+    region: PaintedRegion,
+    startX: number,
+    startY: number,
+    length: number,
+    widthNorm: number,
+    color: RGB,
+    opacity: number,
+    localDelay: number
+  ): void => {
+    const startT = clamp(region.startT + 0.34 + localDelay * 0.18, 0.35, 0.8);
+    drips.push({
+      id: dripId++,
+      regionId: region.id,
+      emotion: region.emotion,
+      startX: clamp(startX, 0.05, 0.95),
+      startY: clamp(startY, 0.1, 0.86),
+      length: clamp(length, 0.07, 0.32),
+      drift: texRng.range(-0.014, 0.014),
+      widthNorm,
+      color,
+      opacity,
+      startT,
+      endT: Math.min(0.96, startT + 0.2),
+      seed: texRng.int(1, 1_000_000),
     });
   };
 
@@ -1094,12 +1301,12 @@ export function directComposition(
     for (let i = 0; i < count; i++) {
       const ang =
         biasAngle !== undefined
-          ? biasAngle + texRng.gaussian() * 0.55
+          ? biasAngle + texRng.gaussian() * 0.58
           : texRng.range(0, Math.PI * 2);
       const dist = Math.abs(texRng.gaussian()) * spread;
       const x = cx + Math.cos(ang) * dist;
       const y = cy + Math.sin(ang) * dist;
-      if (x < 0.03 || x > 0.97 || y < 0.03 || y > 0.97) continue;
+      if (x < 0.02 || x > 0.98 || y < 0.02 || y > 0.98) continue;
 
       const rawHex = texRng.chance(0.45)
         ? texRng.pick(pal.pools)
@@ -1110,72 +1317,500 @@ export function directComposition(
       const roll = texRng.next();
       const radiusNorm =
         roll < 0.72
-          ? texRng.range(0.001, 0.0024)
+          ? texRng.range(0.0011, 0.0025)
           : roll < 0.93
-            ? texRng.range(0.0024, 0.0048)
-            : texRng.range(0.0048, 0.008);
+            ? texRng.range(0.0025, 0.0052)
+            : texRng.range(0.0052, 0.0086);
       splatters.push({
         regionId: region.id,
         x,
         y,
         radiusNorm,
-        elongation: texRng.range(1.0, 1.55),
+        elongation: texRng.range(1.0, 1.58),
         angle: ang,
         color,
-        opacity: roll > 0.78 ? texRng.range(0.24, 0.42) : texRng.range(0.32, 0.72),
+        opacity: roll > 0.78 ? texRng.range(0.24, 0.44) : texRng.range(0.32, 0.72),
         softBleed: roll > 0.78,
         emotion: region.emotion,
         arcPosition: arcPos,
-        startT: clamp(region.startT + 0.35 + texRng.range(0, 0.25), 0.55, 0.95),
+        startT: clamp(region.startT + 0.36 + texRng.range(0, 0.24), 0.56, 0.96),
       });
     }
   };
 
-  // Constellation pairwise separation tracker so points stay crisp and separated
   const constellationCenters: Point2D[] = [];
 
   // =========================================================================
-  // COMPOSE EACH REGION ACCORDING TO THE CHOSEN STRUCTURAL COMPOSITION
+  // COMPOSE EACH REGION WITH MUSEUM-GRADE FINE-ART ARCHITECTURE
   // =========================================================================
   regions.forEach((region, idx) => {
     const moment = moments[idx];
     const pal: EmotionPalette = getPalette(region.emotion);
-    const { cx, cy, rx } = region.bounds;
+    const { cx, cy } = region.bounds;
     const altPigment: PigmentId =
       pal.pigments.pools[0] === region.pigmentId
         ? pal.pigments.washes[Math.min(1, pal.pigments.washes.length - 1)]
         : pal.pigments.pools[0];
     const accentPigment: PigmentId = pal.pigments.accents[0];
+    const deepPigment: PigmentId = chooseDeepChiaroscuroPigment(region.emotion);
     const inkRgb = hexToRgb(pal.inks[0]);
     const haloRgb = hexToRgb(pal.halos[0]);
     const washRgb = getPigment(region.pigmentId).previewRgb;
+    const deepRgb = getPigment(deepPigment).previewRgb;
+
+    // Special monumental coexisting-tension treatment (e.g. Graduation + Missing Father):
+    // Radiant golden soak-stain sky above vs brooding dark mineral lower abyss below!
+    if (
+      relationship === 'coexisting-tension' &&
+      regions.length >= 2 &&
+      compositionId !== 'passage' &&
+      compositionId !== 'fracture' &&
+      compositionId !== 'collision'
+    ) {
+      const isUpperLight = cy < 0.42;
+      if (isUpperLight) {
+        // Luminous Frankenthaler/Turner golden veil entering softly from upper-center & spilling off top-right!
+        pushFlatWash(
+          region,
+          region.pigmentId,
+          { x: 0.04, y: 0.34 },
+          { x: 0.56, y: 0.14 },
+          { x: 1.18, y: 0.2 },
+          0.26,
+          0.36,
+          0.38,
+          0.92,
+          -1,
+          0.36,
+          0.34,
+          0.18,
+          0.38,
+          0
+        );
+        pushBloom(region, 'focal', 'nickel_azo_gold', cx, cy, 0.28, 0.16, -0.14, 0.58, 0.88, 0.34, 0.3, 0.14, Math.PI * 0.5, 0.68);
+        pushBloom(region, 'atmosphere', 'starlight_gold', cx + 0.16, cy - 0.04, 0.32, 0.2, -0.1, 0.3, 0.94, 0.16, 0.22, 0.24, Math.PI * 0.5, 0.5);
+        wetStrokes.push(
+          makeSmoothCurveStroke(
+            wetId++,
+            region.id,
+            region.emotion,
+            moment.position,
+            cx + 0.02,
+            cy + 0.03,
+            -0.2,
+            0.42,
+            -0.14,
+            0.04,
+            concentratePigment(washRgb, 0.16),
+            washRgb,
+            0.024,
+            0.34,
+            0.88,
+            region.startT + 0.28,
+            Math.min(0.88, region.endT),
+            texRng,
+            true
+          )
+        );
+      } else {
+        // Monumental brooding Zao Wou-Ki dark mineral abyss sweeping off left & bottom-right edges + drips!
+        pushFlatWash(
+          region,
+          region.pigmentId,
+          { x: -0.16, y: 0.72 },
+          { x: 0.44, y: 0.64 },
+          { x: 1.16, y: 0.88 },
+          0.38,
+          0.32,
+          0.46,
+          0.86,
+          1,
+          0.62,
+          0.8,
+          0.18,
+          0.46,
+          0
+        );
+        pushBloom(region, 'focal', altPigment, cx - 0.06, cy, 0.28, 0.18, 0.1, 0.6, 0.8, 0.64, 0.82, 0.14, -Math.PI * 0.52, 0.78);
+        pushBloom(region, 'pool', deepPigment, cx - 0.14, cy + 0.06, 0.16, 0.12, -0.12, 0.82, 0.74, 0.72, 0.86, 0.24, -Math.PI * 0.45, 0.7);
+        // Translucent gravity drips falling softly off the deep indigo edge
+        pushDrip(region, cx - 0.16, cy + 0.04, 0.18, 0.006, deepRgb, 0.36, 0);
+        pushDrip(region, cx + 0.02, cy + 0.06, 0.15, 0.005, inkRgb, 0.3, 0.3);
+        // Quiet vertical weeping ink filaments rising gently toward the golden light above
+        for (let k = 0; k < 4; k++) {
+          const sx = clamp(cx - 0.22 + k * 0.13 + compRng.range(-0.02, 0.02), 0.1, 0.88);
+          const sy = compRng.range(0.46, 0.58);
+          const pts = fitCurveWithinMargin(
+            Array.from({ length: 10 }, (_, s) => {
+              const u = s / 9;
+              return { x: sx + Math.sin(u * Math.PI * 1.8 + k) * 0.01, y: sy + 0.28 * u };
+            }),
+            0.05
+          );
+          tendrils.push({
+            id: tendrilId++,
+            regionId: region.id,
+            emotion: region.emotion,
+            arcPosition: moment.position,
+            direction: 'weeping',
+            spine: pts,
+            crownIndex: 0,
+            inkColor: inkRgb,
+            haloColor: haloRgb,
+            stemWidthNorm: 0.0022,
+            haloRadiusNorm: 0.03,
+            haloOpacity: 0.36,
+            hasWisps: true,
+            startT: clamp(region.startT + 0.34 + k * 0.04, 0.36, 0.76),
+            endT: Math.min(0.94, region.endT),
+            seed: texRng.int(1, 1_000_000),
+          });
+        }
+      }
+      return;
+    }
 
     switch (compositionId) {
       case 'stillness': {
-        // Radical restraint: 1..2 whisper-pale washes occupying only ~15-25% of cotton paper!
-        // ZERO tendrils, ZERO splatters, ZERO wet strokes, ZERO dry-brush!
+        // Agnes Martin / late Turner luminous minimalist veil:
+        // Broad, gossamer horizontal atmospheric bands stretching gracefully across 55-78% width,
+        // leaving ~65-72% glowing cotton paper! ZERO tendrils, ZERO splatters, ZERO heavy strokes!
         if (idx === 0) {
-          pushBloom(region, 'atmosphere', region.pigmentId, cx, cy, 0.18, 0.11, compRng.range(-0.1, 0.1), 0.28, 0.96, 0.14, 0.42, 0);
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: 0.06, y: cy + 0.02 },
+            { x: 0.5, y: cy - 0.02 },
+            { x: 0.94, y: cy + 0.01 },
+            0.16,
+            0.13,
+            0.22,
+            0.97,
+            1,
+            0.16,
+            0.52,
+            0.22,
+            0.42,
+            0
+          );
+          pushFlatWash(
+            region,
+            altPigment,
+            { x: 0.18, y: cy + 0.08 },
+            { x: 0.54, y: cy + 0.06 },
+            { x: 0.88, y: cy + 0.09 },
+            0.09,
+            0.08,
+            0.18,
+            0.96,
+            0,
+            0.12,
+            0.46,
+            0.18,
+            0.34,
+            0.26
+          );
         } else if (idx === 1) {
-          pushBloom(region, 'atmosphere', region.pigmentId, cx, cy, 0.12, 0.08, compRng.range(-0.1, 0.1), 0.22, 0.97, 0.12, 0.38, 0.3);
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: 0.16, y: cy - 0.02 },
+            { x: 0.52, y: cy - 0.04 },
+            { x: 0.86, y: cy },
+            0.1,
+            0.08,
+            0.16,
+            0.97,
+            0,
+            0.1,
+            0.4,
+            0.14,
+            0.3,
+            0.3
+          );
         }
         break;
       }
 
       case 'solitude': {
-        // Quiet focused island (75-85% untouched cotton paper!). ZERO splatters, ZERO dry-brush!
-        pushBloom(region, 'focal', region.pigmentId, cx, cy, 0.115, 0.1, compRng.range(-0.2, 0.2), 0.52, 0.86, 0.42, 0.65, 0);
+        // Wu Guanzhong / Zen ink-wash architectural asymmetry:
+        // Sweeping gossamer atmospheric mist bleeding off one corner, framing a deeply layered
+        // sculptural focal mineral wash + 1-2 poetic calligraphic lines (~55-62% open liubai paper!).
         if (idx === 0) {
-          pushBloom(region, 'atmosphere', region.pigmentId, cx + 0.02, cy + 0.01, 0.155, 0.135, compRng.range(-0.15, 0.15), 0.26, 0.94, 0.18, 0.45, 0.22);
+          const anchorLeft = cx < 0.5;
+          // Gossamer atmospheric mist entering softly off the lower corner
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: anchorLeft ? -0.14 : 1.14, y: 0.92 },
+            { x: anchorLeft ? 0.22 : 0.78, y: 0.68 },
+            { x: anchorLeft ? 0.54 : 0.46, y: 0.54 },
+            0.34,
+            0.18,
+            0.22,
+            0.95,
+            0,
+            0.16,
+            0.56,
+            0.24,
+            0.38,
+            0
+          );
+          // Richly layered lost-and-found focal sculptural wash (found crisp top edge, lost misty base!)
+          pushBloom(
+            region,
+            'focal',
+            region.pigmentId,
+            cx,
+            cy,
+            0.2,
+            0.155,
+            compRng.range(-0.22, 0.22),
+            0.54,
+            0.84,
+            0.52,
+            0.72,
+            0.14,
+            -Math.PI * 0.42,
+            0.78
+          );
+          // Deep mineral interior chiaroscuro heart
+          pushBloom(
+            region,
+            'pool',
+            deepPigment,
+            cx + (anchorLeft ? -0.04 : 0.04),
+            cy + 0.02,
+            0.095,
+            0.075,
+            compRng.range(-0.3, 0.3),
+            0.72,
+            0.76,
+            0.58,
+            0.78,
+            0.26,
+            -Math.PI * 0.35,
+            0.68
+          );
+          // Single quiet Wu Guanzhong calligraphic accent line anchoring the focal space
+          wetStrokes.push(
+            makeSmoothCurveStroke(
+              wetId++,
+              region.id,
+              region.emotion,
+              moment.position,
+              cx + (anchorLeft ? 0.06 : -0.06),
+              cy - 0.04,
+              anchorLeft ? -0.42 : -2.72,
+              0.3,
+              0.16 * (anchorLeft ? -1 : 1),
+              0.05,
+              inkRgb,
+              washRgb,
+              0.014,
+              0.44,
+              0.82,
+              region.startT + 0.34,
+              Math.min(0.88, region.endT),
+              texRng,
+              true
+            )
+          );
+        } else {
+          // Distant subtle echo wash across open paper
+          pushBloom(
+            region,
+            'atmosphere',
+            region.pigmentId,
+            cx,
+            cy,
+            0.15,
+            0.11,
+            0.12,
+            0.32,
+            0.92,
+            0.26,
+            0.58,
+            0.22,
+            Math.PI * 0.5,
+            0.6
+          );
         }
-        // Subtle weeping reed ONLY if deep loneliness/melancholy (never for serene reading solitude)
-        if (moment.state === 'loneliness' && moment.motif !== 'reading-solitude' && idx === 0) {
+        break;
+      }
+
+      case 'horizon': {
+        // Monumental J.M.W. Turner / Mark Rothko edge-to-edge layered horizontal bands!
+        // Bleeds cleanly off BOTH left & right paper edges beneath a glowing upper cotton sky!
+        // ZERO tendrils, ZERO splatters!
+        if (idx === 0) {
+          // Whisper-pale upper sky atmosphere grazing the horizon
+          pushFlatWash(
+            region,
+            accentPigment,
+            { x: -0.14, y: 0.44 },
+            { x: 0.5, y: 0.4 },
+            { x: 1.14, y: 0.45 },
+            0.22,
+            0.2,
+            0.2,
+            0.96,
+            -1,
+            0.16,
+            0.44,
+            0.18,
+            0.35,
+            0
+          );
+          // Primary sweeping horizon band with crisp found upper waterline & lost watery reflection below!
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: -0.14, y: cy - 0.02 },
+            { x: 0.48, y: cy - 0.05 },
+            { x: 1.14, y: cy - 0.01 },
+            0.24,
+            0.28,
+            0.52,
+            0.88,
+            1,
+            0.58,
+            0.68,
+            0.2,
+            0.62,
+            0.12
+          );
+          // Deep luminous mineral horizon seam (chiaroscuro depth!)
+          pushFlatWash(
+            region,
+            deepPigment,
+            { x: -0.1, y: cy + 0.02 },
+            { x: 0.52, y: cy + 0.0 },
+            { x: 1.12, y: cy + 0.03 },
+            0.09,
+            0.11,
+            0.58,
+            0.78,
+            1,
+            0.66,
+            0.74,
+            0.28,
+            0.68,
+            0.24
+          );
+          // Lower atmospheric reflection glaze bleeding gently toward bottom edge
+          pushFlatWash(
+            region,
+            altPigment,
+            { x: -0.12, y: cy + 0.14 },
+            { x: 0.46, y: cy + 0.17 },
+            { x: 1.12, y: cy + 0.13 },
+            0.22,
+            0.18,
+            0.34,
+            0.94,
+            0,
+            0.22,
+            0.58,
+            0.26,
+            0.48,
+            0.32
+          );
+        } else {
+          // Harmonious secondary horizontal stratum bleeding off both edges
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: -0.12, y: cy },
+            { x: 0.52, y: cy - 0.03 },
+            { x: 1.12, y: cy + 0.02 },
+            0.18,
+            0.2,
+            0.38,
+            0.92,
+            1,
+            0.34,
+            0.56,
+            0.22,
+            0.52,
+            0.18
+          );
+        }
+        break;
+      }
+
+      case 'descent': {
+        // Zao Wou-Ki / Sumi-e brooding depth:
+        // Heavy mineral washes sweeping across the ENTIRE lower half bleeding off bottom edges,
+        // translucent gravity drips + quiet poetic weeping ink trails descending from the upper void!
+        if (idx === 0) {
+          // Brooding upper-mid atmospheric mist
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: -0.12, y: 0.62 },
+            { x: 0.44, y: 0.54 },
+            { x: 1.12, y: 0.7 },
+            0.34,
+            0.3,
+            0.38,
+            0.9,
+            1,
+            0.48,
+            0.76,
+            0.16,
+            0.46,
+            0
+          );
+          // Heavy lower ground soak-stain bleeding off bottom edge!
+          pushFlatWash(
+            region,
+            deepPigment,
+            { x: -0.1, y: 0.86 },
+            { x: 0.42, y: 0.78 },
+            { x: 1.08, y: 0.92 },
+            0.34,
+            0.28,
+            0.66,
+            0.78,
+            1,
+            0.72,
+            0.86,
+            0.12,
+            0.4,
+            0.16
+          );
+          pushBloom(region, 'pool', deepPigment, cx, cy + 0.04, 0.22, 0.16, -0.12, 0.8, 0.76, 0.68, 0.86, 0.24, -Math.PI * 0.48, 0.76);
+          pushBloom(region, 'accent', accentPigment, clamp(cx + 0.28, 0.22, 0.84), 0.74, 0.16, 0.12, 0.14, 0.56, 0.84, 0.48, 0.78, 0.3, -Math.PI * 0.5, 0.66);
+          // Translucent gravity drips falling off the wet heavy ridge
+          pushDrip(region, cx - 0.12, 0.62, 0.24, 0.007, deepRgb, 0.42, 0);
+          pushDrip(region, cx + 0.08, 0.64, 0.2, 0.006, inkRgb, 0.34, 0.25);
+          pushDrip(region, clamp(cx + 0.26, 0.2, 0.85), 0.68, 0.18, 0.005, deepRgb, 0.3, 0.5);
+        } else {
+          pushBloom(region, 'focal', region.pigmentId, cx, cy, 0.24, 0.17, 0.12, 0.58, 0.84, 0.56, 0.78, 0.14, -Math.PI * 0.5, 0.72);
+          pushDrip(region, cx, cy - 0.04, 0.18, 0.006, inkRgb, 0.34, 0.2);
+        }
+
+        // Delicate Sample 1 weeping vertical ink-bleed trails descending from the empty upper void
+        const stemCount = idx === 0 ? 5 : 3;
+        for (let k = 0; k < stemCount; k++) {
+          const sx = clamp(
+            (idx === 0 ? 0.16 : 0.54) + k * 0.11 + compRng.range(-0.02, 0.02),
+            0.09,
+            0.91
+          );
+          const sy = compRng.range(0.24, 0.48);
+          const len = compRng.range(0.26, 0.42);
+          const phase = texRng.range(0, Math.PI * 2);
           const pts = fitCurveWithinMargin(
-            Array.from({ length: 10 }, (_, k) => {
-              const u = k / 9;
-              return { x: cx + Math.sin(u * Math.PI * 1.5) * 0.012, y: cy - 0.16 + u * 0.26 };
+            Array.from({ length: 11 }, (_, s) => {
+              const u = s / 10;
+              return {
+                x: sx + Math.sin(u * Math.PI * 2 + phase) * 0.012 + texRng.gaussian() * 0.002,
+                y: sy + len * u,
+              };
             }),
-            0.08
+            0.05
           );
           tendrils.push({
             id: tendrilId++,
@@ -1188,110 +1823,11 @@ export function directComposition(
             inkColor: inkRgb,
             haloColor: haloRgb,
             stemWidthNorm: 0.0024,
-            haloRadiusNorm: 0.032,
-            haloOpacity: 0.34,
-            hasWisps: true,
-            startT: region.startT + 0.35,
-            endT: Math.min(0.92, region.endT),
-            seed: texRng.int(1, 1_000_000),
-          });
-        }
-        break;
-      }
-
-      case 'horizon': {
-        // Long, calm horizontal bands (aspectRatio 3.0..4.4), vast untouched upper sky!
-        // ZERO tendrils, ZERO splatters, ZERO dry-brush!
-        const bandW = compRng.range(0.38, 0.48);
-        const bandH = bandW / compRng.range(3.2, 4.3);
-        const tilt = compRng.range(-0.03, 0.03);
-        pushBloom(region, 'atmosphere', region.pigmentId, cx, cy, bandW, bandH, tilt, 0.42, 0.93, 0.22, 0.56, 0);
-        if (idx === 0) {
-          pushBloom(region, 'focal', altPigment, cx + compRng.range(-0.08, 0.08), cy + 0.035, bandW * 0.72, bandH * 0.72, tilt, 0.48, 0.88, 0.32, 0.62, 0.25);
-          // Optional single delicate horizontal waterline wash stroke
-          wetStrokes.push(
-            makeSmoothCurveStroke(
-              wetId++,
-              region.id,
-              region.emotion,
-              moment.position,
-              0.5,
-              cy + 0.015,
-              0.01,
-              0.52,
-              0.02,
-              0,
-              mixRgb(inkRgb, washRgb, 0.55),
-              washRgb,
-              0.014,
-              0.24,
-              0.92,
-              region.startT + 0.35,
-              Math.min(0.88, region.endT),
-              texRng
-            )
-          );
-        }
-        break;
-      }
-
-      case 'descent': {
-        // Heavy settled washes anchored low along bottom third, wide empty upper sky!
-        // When paired with bright coexisting-tension (e.g. graduation + grief), keep the bright upper region
-        // luminous and free of weeping stems so the emotional polarity reads with crystalline honesty!
-        const isBrightCounterweight =
-          relationship === 'coexisting-tension' &&
-          (region.emotion === 'joy' ||
-            region.emotion === 'hope' ||
-            region.emotion === 'excitement' ||
-            moment.state === 'pride' ||
-            moment.motif === 'achievement-light');
-
-        if (isBrightCounterweight) {
-          pushBloom(region, 'atmosphere', region.pigmentId, cx, cy, 0.2, 0.135, -0.08, 0.42, 0.92, 0.24, 0.34, 0);
-          pushBloom(region, 'focal', altPigment, cx + 0.02, cy, 0.12, 0.09, -0.06, 0.56, 0.88, 0.28, 0.3, 0.16);
-          break;
-        }
-
-        // ZERO splatters, ZERO dry-brush! Soft gravity-pulled weeping tendrils (Sample 1 homage!).
-        pushBloom(region, 'focal', region.pigmentId, cx, cy, 0.165, 0.125, compRng.range(-0.18, 0.18), 0.56, 0.88, 0.48, 0.74, 0);
-        pushBloom(region, 'pool', altPigment, cx + compRng.range(-0.06, 0.06), clamp(cy + 0.05, 0.66, 0.86), 0.095, 0.08, compRng.range(-0.2, 0.2), 0.76, 0.8, 0.56, 0.8, 0.2);
-        if (idx === 0) {
-          pushBloom(region, 'accent', accentPigment, clamp(cx + 0.24, 0.2, 0.82), clamp(cy + 0.03, 0.68, 0.86), 0.075, 0.068, 0.1, 0.62, 0.86, 0.44, 0.76, 0.32);
-        }
-        // Delicate gravity-pulled weeping vertical tendrils descending from mid-height into the pools
-        const stemCount = idx === 0 ? 5 : 4;
-        for (let k = 0; k < stemCount; k++) {
-          const sx = clamp(cx - rx * 0.7 + (k / Math.max(1, stemCount - 1)) * rx * 1.4 + compRng.range(-0.02, 0.02), 0.12, 0.88);
-          const sy = compRng.range(0.32, 0.54);
-          const len = compRng.range(0.22, 0.36);
-          const phase = texRng.range(0, Math.PI * 2);
-          const pts = fitCurveWithinMargin(
-            Array.from({ length: 11 }, (_, s) => {
-              const u = s / 10;
-              return {
-                x: sx + Math.sin(u * Math.PI * 2 + phase) * 0.011 + texRng.gaussian() * 0.002,
-                y: sy + len * u,
-              };
-            }),
-            0.06
-          );
-          tendrils.push({
-            id: tendrilId++,
-            regionId: region.id,
-            emotion: region.emotion,
-            arcPosition: moment.position,
-            direction: 'weeping',
-            spine: pts,
-            crownIndex: 0,
-            inkColor: inkRgb,
-            haloColor: haloRgb,
-            stemWidthNorm: 0.0026,
             haloRadiusNorm: 0.036,
             haloOpacity: 0.44,
             hasWisps: true,
-            startT: clamp(region.startT + 0.32 + k * 0.04, 0.35, 0.74),
-            endT: Math.min(0.94, region.endT + 0.08),
+            startT: clamp(region.startT + 0.34 + k * 0.04, 0.36, 0.76),
+            endT: Math.min(0.95, region.endT + 0.06),
             seed: texRng.int(1, 1_000_000),
           });
         }
@@ -1299,50 +1835,107 @@ export function directComposition(
       }
 
       case 'ascent': {
-        // Unbroken sweeping diagonal upward lift climbing bottom-left -> center -> luminous upper-right!
-        const liftAngle = -0.66 + compRng.range(-0.08, 0.08);
-        pushBloom(region, 'atmosphere', region.pigmentId, cx, cy, 0.24, 0.125, liftAngle, 0.42, 0.9, 0.28, 0.46, 0);
-        pushBloom(region, 'focal', idx === regions.length - 1 ? accentPigment : altPigment, cx + 0.04, cy - 0.04, 0.15, 0.09, liftAngle, 0.54, 0.85, 0.36, 0.48, 0.18);
+        // Georgia O'Keeffe / Zao Wou-Ki monumental diagonal upward surge:
+        // Deep grounded anchor spilling off lower-left -> broad soaring hake washes lifting across 80%
+        // of the canvas into luminous golden/lavender mist off upper-right!
+        const liftAngle = -0.64 + compRng.range(-0.08, 0.08);
         if (idx === 0) {
-          // Luminous transitional rising bridge wash across mid-sheet so lift feels continuous & soaring
-          pushBloom(region, 'atmosphere', altPigment, 0.48 + compRng.range(-0.04, 0.04), 0.5 + compRng.range(-0.04, 0.04), 0.22, 0.105, liftAngle, 0.34, 0.93, 0.22, 0.44, 0.22);
+          // Grounded darker diagonal soak-stain surge launching from beyond bottom-left edge
+          pushFlatWash(
+            region,
+            deepPigment,
+            { x: -0.1, y: 1.04 },
+            { x: 0.28, y: 0.68 },
+            { x: 0.64, y: 0.4 },
+            0.34,
+            0.2,
+            0.54,
+            0.84,
+            -1,
+            0.6,
+            0.66,
+            0.18,
+            0.52,
+            0
+          );
+          // Soaring sweeping mid-wash carrying light upward off upper-right edge!
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: 0.04, y: 0.9 },
+            { x: 0.5, y: 0.48 },
+            { x: 1.12, y: 0.06 },
+            0.28,
+            0.36,
+            0.44,
+            0.9,
+            1,
+            0.36,
+            0.48,
+            0.22,
+            0.48,
+            0.14
+          );
+          pushBloom(region, 'focal', altPigment, 0.34, 0.64, 0.22, 0.13, liftAngle, 0.56, 0.82, 0.46, 0.54, 0.2, liftAngle - Math.PI * 0.5, 0.74);
+        } else {
+          // Luminous upper-right light spill bleeding off the top-right edge
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: 0.38, y: 0.54 },
+            { x: 0.72, y: 0.28 },
+            { x: 1.12, y: -0.04 },
+            0.24,
+            0.34,
+            0.46,
+            0.9,
+            -1,
+            0.34,
+            0.42,
+            0.2,
+            0.44,
+            0.1
+          );
+          pushBloom(region, 'focal', accentPigment, cx, cy, 0.24, 0.15, liftAngle, 0.52, 0.88, 0.34, 0.38, 0.2, liftAngle + Math.PI * 0.5, 0.66);
         }
-        // Sweeping upward diagonal sable brushstroke
+
+        // Dynamic upward calligraphic Zao Wou-Ki sweeps cutting through the rising mist
         wetStrokes.push(
           makeSmoothCurveStroke(
             wetId++,
             region.id,
             region.emotion,
             moment.position,
-            idx === 0 ? 0.46 : cx,
-            idx === 0 ? 0.52 : cy,
+            idx === 0 ? 0.36 : 0.68,
+            idx === 0 ? 0.62 : 0.32,
             liftAngle,
-            idx === 0 ? 0.36 : 0.26,
-            -0.14,
-            0.04,
-            mixRgb(inkRgb, washRgb, 0.42),
+            0.46,
+            -0.16,
+            0.05,
+            mixRgb(inkRgb, deepRgb, 0.45),
             washRgb,
             0.024,
-            0.34,
-            0.88,
+            0.44,
+            0.84,
             region.startT + 0.26,
             Math.min(0.88, region.endT),
-            texRng
+            texRng,
+            true
           )
         );
-        // Graceful ascending light stems lifting toward upper-right open light
+        // Fine ascending light filaments lifting into the upper-right sky
         const riseCount = idx === 0 ? 3 : 2;
         for (let k = 0; k < riseCount; k++) {
-          const bx = clamp(cx + (k - 1) * 0.065, 0.12, 0.86);
-          const by = clamp(cy + 0.09, 0.26, 0.86);
-          const hLen = compRng.range(0.24, 0.36);
-          const lean = compRng.range(0.08, 0.15);
+          const bx = clamp(cx + (k - 1) * 0.08, 0.1, 0.86);
+          const by = clamp(cy + 0.12, 0.28, 0.9);
+          const hLen = compRng.range(0.28, 0.42);
+          const lean = compRng.range(0.12, 0.2);
           const pts = fitCurveWithinMargin(
             Array.from({ length: 10 }, (_, s) => {
               const u = s / 9;
-              return { x: bx + lean * u + Math.sin(u * Math.PI) * 0.014, y: by - hLen * u };
+              return { x: bx + lean * u + Math.sin(u * Math.PI) * 0.016, y: by - hLen * u };
             }),
-            0.07
+            0.05
           );
           tendrils.push({
             id: tendrilId++,
@@ -1354,30 +1947,64 @@ export function directComposition(
             crownIndex: pts.length - 1,
             inkColor: inkRgb,
             haloColor: haloRgb,
-            stemWidthNorm: 0.0023,
+            stemWidthNorm: 0.0022,
             haloRadiusNorm: 0.032,
-            haloOpacity: 0.4,
+            haloOpacity: 0.38,
             hasWisps: true,
-            startT: clamp(region.startT + 0.36 + k * 0.05, 0.4, 0.78),
-            endT: Math.min(0.94, region.endT + 0.06),
+            startT: clamp(region.startT + 0.38 + k * 0.05, 0.42, 0.78),
+            endT: Math.min(0.95, region.endT + 0.05),
             seed: texRng.int(1, 1_000_000),
           });
         }
-        pushSplatterCloud(region, cx + 0.06, cy - 0.08, 0.18, 28, liftAngle);
+        pushSplatterCloud(region, cx + 0.08, cy - 0.08, 0.22, 34, liftAngle);
         break;
       }
 
       case 'embrace': {
-        // Lush, organic, asymmetric nested watercolor forms cradling a tender glowing heart
-        // (Zero literal parentheses, zero jagged angles, zero dry-brush, zero scattered splatters!)
+        // Georgia O'Keeffe / Helen Frankenthaler monumental curving soak-stain folds:
+        // Lush, expansive curving translucent petals sweeping around a radiant warm heart (60-72% canvas!)
+        // ZERO jagged angles, ZERO dry-brush, ZERO splatters, ZERO literal parentheses!
         if (idx === 0) {
-          // Outer soft enveloping blush veil
-          pushBloom(region, 'atmosphere', region.pigmentId, cx - 0.03, cy + 0.02, 0.3, 0.25, -0.18, 0.36, 0.92, 0.28, 0.38, 0);
-          // Warm asymmetric cradling halo hugging from upper-right
-          pushBloom(region, 'atmosphere', accentPigment, cx + 0.06, cy - 0.04, 0.22, 0.19, 0.24, 0.34, 0.9, 0.32, 0.36, 0.12);
-          // Tender intimate core nestled inside
-          pushBloom(region, 'focal', altPigment, cx - 0.01, cy + 0.01, 0.14, 0.125, -0.1, 0.56, 0.84, 0.36, 0.4, 0.2);
-          // Broad, ultra-soft painterly cradling watercolor sweep curving gently underneath the heart
+          // Monumental outer curving rose/blush soak-stain sweeping from off bottom-left around the heart
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: -0.08, y: 0.88 },
+            { x: 0.46, y: 0.82 },
+            { x: 0.92, y: 0.36 },
+            0.34,
+            0.26,
+            0.36,
+            0.92,
+            -1,
+            0.34,
+            0.4,
+            0.14,
+            0.42,
+            0
+          );
+          // Enveloping upper-left warm fold curving gently over the center
+          pushFlatWash(
+            region,
+            accentPigment,
+            { x: 0.08, y: 0.26 },
+            { x: 0.52, y: 0.16 },
+            { x: 0.96, y: 0.62 },
+            0.26,
+            0.3,
+            0.32,
+            0.92,
+            1,
+            0.3,
+            0.36,
+            0.12,
+            0.38,
+            0.12
+          );
+          // Deeply layered warm cradling mid-bloom & glowing intimate heart
+          pushBloom(region, 'focal', altPigment, cx - 0.02, cy + 0.02, 0.24, 0.2, -0.16, 0.56, 0.86, 0.38, 0.4, 0.2, Math.PI * 0.65, 0.66);
+          pushBloom(region, 'pool', deepPigment, cx + 0.02, cy, 0.14, 0.12, 0.12, 0.66, 0.82, 0.4, 0.38, 0.28, -Math.PI * 0.35, 0.6);
+          // Broad tender curving sable wash sweep cradling the warmth
           wetStrokes.push(
             makeSmoothCurveStroke(
               wetId++,
@@ -1385,87 +2012,158 @@ export function directComposition(
               region.emotion,
               moment.position,
               cx - 0.02,
-              cy + 0.13,
-              -0.14,
-              0.38,
-              0.22,
-              0.04,
-              mixRgb(inkRgb, washRgb, 0.55),
-              washRgb,
-              0.042,
-              0.28,
-              0.94,
-              region.startT + 0.28,
-              Math.min(0.86, region.endT),
-              texRng
-            ),
-            makeSmoothCurveStroke(
-              wetId++,
-              region.id,
-              region.emotion,
-              moment.position,
-              cx + 0.05,
-              cy - 0.11,
-              0.2,
-              0.3,
-              -0.2,
-              -0.03,
-              mixRgb(washRgb, getPigment(accentPigment).previewRgb, 0.5),
-              washRgb,
-              0.034,
+              cy + 0.15,
+              -0.16,
+              0.52,
               0.24,
+              0.04,
+              mixRgb(inkRgb, washRgb, 0.5),
+              washRgb,
+              0.046,
+              0.3,
               0.94,
-              region.startT + 0.34,
+              region.startT + 0.3,
               Math.min(0.88, region.endT),
-              texRng
+              texRng,
+              true
             )
           );
         } else {
-          // Glowing inner warmth nestled inside the outer embrace
-          pushBloom(region, 'pool', region.pigmentId, cx + compRng.range(-0.02, 0.02), cy + compRng.range(-0.02, 0.02), 0.1, 0.09, compRng.range(-0.2, 0.2), 0.62, 0.84, 0.34, 0.36, 0.16);
+          // Nested glowing golden/rose warmth radiating inside the embrace
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: 0.22, y: 0.58 },
+            { x: 0.5, y: 0.44 },
+            { x: 0.78, y: 0.54 },
+            0.2,
+            0.18,
+            0.44,
+            0.9,
+            0,
+            0.28,
+            0.34,
+            0.1,
+            0.34,
+            0.14
+          );
+          pushBloom(region, 'pool', region.pigmentId, cx, cy, 0.15, 0.13, 0.1, 0.64, 0.85, 0.36, 0.36, 0.24, Math.PI * 0.25, 0.55);
         }
         break;
       }
 
       case 'collision': {
-        // Two bold opposing diagonal masses surging into a sharp center seam!
-        // ZERO flower/dandelion tendrils! Forceful dry-brush & splatter impact!
+        // Joan Mitchell / Franz Kline dramatic edge-to-edge diagonal clash!
+        // Two huge opposing painterly surges slashing inward from opposite corners into a high-tension seam!
+        // ZERO flower tendrils!
         const isLeftSurge = idx % 2 === 0;
         const surgeAngle = isLeftSurge ? 0.54 : -2.6;
-        pushBloom(region, 'focal', region.pigmentId, cx, cy, 0.22, 0.115, isLeftSurge ? 0.54 : -0.54, 0.62, 0.54, 0.88, 0.78, 0);
-        pushBloom(region, 'pool', altPigment, isLeftSurge ? cx + 0.09 : cx - 0.09, isLeftSurge ? cy + 0.05 : cy - 0.05, 0.11, 0.08, isLeftSurge ? 0.52 : -0.52, 0.78, 0.48, 0.92, 0.82, 0.18);
+        if (isLeftSurge) {
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: -0.12, y: 0.14 },
+            { x: 0.26, y: 0.34 },
+            { x: 0.6, y: 0.56 },
+            0.36,
+            0.22,
+            0.62,
+            0.56,
+            1,
+            0.88,
+            0.78,
+            0.34,
+            0.72,
+            0
+          );
+          pushFlatWash(
+            region,
+            deepPigment,
+            { x: -0.06, y: 0.32 },
+            { x: 0.28, y: 0.44 },
+            { x: 0.54, y: 0.54 },
+            0.2,
+            0.14,
+            0.76,
+            0.48,
+            -1,
+            0.92,
+            0.84,
+            0.38,
+            0.76,
+            0.14
+          );
+          pushBloom(region, 'pool', deepPigment, 0.42, 0.46, 0.16, 0.11, 0.52, 0.84, 0.52, 0.9, 0.82, 0.2, 0.52, 0.82);
+        } else {
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: 1.12, y: 0.86 },
+            { x: 0.74, y: 0.66 },
+            { x: 0.42, y: 0.44 },
+            0.36,
+            0.22,
+            0.62,
+            0.56,
+            -1,
+            0.88,
+            0.78,
+            0.34,
+            0.72,
+            0
+          );
+          pushFlatWash(
+            region,
+            deepPigment,
+            { x: 1.06, y: 0.66 },
+            { x: 0.72, y: 0.56 },
+            { x: 0.46, y: 0.48 },
+            0.2,
+            0.14,
+            0.76,
+            0.48,
+            1,
+            0.92,
+            0.84,
+            0.38,
+            0.76,
+            0.14
+          );
+          pushBloom(region, 'pool', deepPigment, 0.58, 0.54, 0.16, 0.11, -0.52, 0.84, 0.52, 0.9, 0.82, 0.2, -2.62, 0.82);
+        }
 
-        // Opposing wet ribbon driving toward center collision seam
+        // Fierce sweeping calligraphic slash driving into the collision seam
         wetStrokes.push(
           makeSmoothCurveStroke(
             wetId++,
             region.id,
             region.emotion,
             moment.position,
-            isLeftSurge ? 0.36 : 0.64,
-            isLeftSurge ? 0.43 : 0.57,
-            isLeftSurge ? 0.52 : -0.52,
-            0.3,
+            isLeftSurge ? 0.34 : 0.66,
+            isLeftSurge ? 0.42 : 0.58,
+            isLeftSurge ? 0.5 : -0.5,
+            0.48,
             isLeftSurge ? 0.14 : -0.14,
-            0,
+            0.05,
             inkRgb,
-            washRgb,
-            0.03,
-            0.54,
+            deepRgb,
+            0.032,
             0.62,
+            0.6,
             region.startT + 0.24,
             Math.min(0.84, region.endT),
-            texRng
+            texRng,
+            true
           )
         );
 
-        // Forceful opposing dry-brush sweeps colliding across the center
-        const dryPerSide = idx === 0 ? 3 : 2;
+        // Forceful scumbled dry-brush drags slashing across the collision axis
+        const dryPerSide = idx === 0 ? 3 : 3;
         for (let k = 0; k < dryPerSide; k++) {
-          const ang = (isLeftSurge ? 0.5 : -0.5) + compRng.range(-0.18, 0.18);
-          const len = compRng.range(0.28, 0.42);
-          const scx = clamp(cx + (isLeftSurge ? 0.08 : -0.08) + compRng.range(-0.04, 0.04), 0.2, 0.8);
-          const scy = clamp(cy + (k - 1) * 0.06, 0.2, 0.8);
+          const ang = (isLeftSurge ? 0.48 : -0.48) + compRng.range(-0.2, 0.2);
+          const len = compRng.range(0.36, 0.56);
+          const scx = clamp(cx + (isLeftSurge ? 0.1 : -0.1) + compRng.range(-0.04, 0.04), 0.18, 0.82);
+          const scy = clamp(cy + (k - 1) * 0.08, 0.16, 0.84);
           const dx = Math.cos(ang) * len * 0.5;
           const dy = Math.sin(ang) * len * 0.5;
           const [s, c, e] = fitCurveWithinMargin(
@@ -1474,7 +2172,7 @@ export function directComposition(
               { x: scx - dy * 0.14, y: scy + dx * 0.14 },
               { x: scx + dx, y: scy + dy },
             ],
-            0.09
+            0.06
           );
           dryBrushes.push({
             id: dryId++,
@@ -1485,111 +2183,209 @@ export function directComposition(
             control: c,
             end: e,
             color: inkRgb,
-            widthNorm: compRng.range(0.04, 0.066),
-            bristles: 15,
-            opacity: compRng.range(0.28, 0.42),
-            startT: clamp(region.startT + 0.3 + k * 0.06, 0.35, 0.72),
+            widthNorm: compRng.range(0.048, 0.082),
+            bristles: 16,
+            opacity: compRng.range(0.3, 0.46),
+            startT: clamp(region.startT + 0.28 + k * 0.06, 0.32, 0.74),
             endT: Math.min(0.9, region.endT),
             seed: texRng.int(1, 1_000_000),
           });
         }
-        pushSplatterCloud(region, 0.5, 0.5, 0.26, idx === 0 ? 110 : 75, surgeAngle);
+        pushDrip(region, isLeftSurge ? 0.44 : 0.56, 0.52, 0.22, 0.006, deepRgb, 0.42, 0.2);
+        pushSplatterCloud(region, 0.5, 0.5, 0.32, idx === 0 ? 140 : 95, surgeAngle);
         break;
       }
 
       case 'eruption': {
-        // Explosive Sample-2 wet-on-wet watercolor surge radiating asymmetrically from a vibrant dense core!
-        // Varied scales & wet clouds + energetic arcing sable strokes + outward-flung splatter jets (never a rigid flower!)
+        // Joan Mitchell / Kandinsky / Sample 2 exhilarating painterly burst (68-82% presence!):
+        // Expansive asymmetric sweeping soak-stain waves + velvety ruby/gold/rose pools + joyful spray (ZERO pinwheel spokes!)
         if (idx === 0) {
-          // Luminous wide golden/coral atmospheric burst glow
-          pushBloom(region, 'atmosphere', region.pigmentId, cx, cy, 0.28, 0.24, compRng.range(-0.4, 0.4), 0.38, 0.88, 0.32, 0.38, 0);
-          // Rich velvety core pool
-          pushBloom(region, 'pool', altPigment, cx - 0.02, cy + 0.01, 0.115, 0.105, 0, 0.82, 0.76, 0.56, 0.44, 0.06);
-          // Asymmetric bursting wet-on-wet blooms flinging outward at varied distances & sizes
-          const burstSpecs = [
-            { ang: -2.4, dist: 0.16, rx: 0.145, ry: 0.115, pig: region.pigmentId },
-            { ang: -0.55, dist: 0.19, rx: 0.13, ry: 0.095, pig: accentPigment },
-            { ang: 0.65, dist: 0.14, rx: 0.125, ry: 0.105, pig: region.pigmentId },
-            { ang: 2.35, dist: 0.18, rx: 0.11, ry: 0.09, pig: accentPigment },
-          ];
-          burstSpecs.forEach((b, k) => {
-            const a = b.ang + compRng.range(-0.25, 0.25);
-            pushBloom(
-              region,
-              'focal',
-              b.pig,
-              cx + Math.cos(a) * b.dist,
-              cy + Math.sin(a) * b.dist * 0.84,
-              b.rx,
-              b.ry,
-              a,
-              0.52,
-              0.82,
-              0.48,
-              0.44,
-              0.12 + k * 0.06
-            );
-          });
-          // 3 outward sweeping calligraphic sable arcs
+          // Broad diagonal exuberant sweep surging from off lower-left across the heart toward upper-right
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: -0.12, y: 0.78 },
+            { x: 0.44, y: 0.44 },
+            { x: 1.14, y: 0.18 },
+            0.34,
+            0.4,
+            0.44,
+            0.86,
+            1,
+            0.46,
+            0.42,
+            0.22,
+            0.46,
+            0
+          );
+          // Warm golden-coral counter-wave sweeping up from center-bottom toward upper-left
+          pushFlatWash(
+            region,
+            accentPigment,
+            { x: 0.08, y: 0.16 },
+            { x: 0.48, y: 0.5 },
+            { x: 0.94, y: 0.94 },
+            0.24,
+            0.34,
+            0.38,
+            0.88,
+            -1,
+            0.42,
+            0.44,
+            0.18,
+            0.42,
+            0.1
+          );
+          // Asymmetric vibrant Sample-2 velvet wet-in-wet blooms & glowing golden/rose pools!
+          pushBloom(region, 'pool', deepPigment, cx - 0.06, cy + 0.03, 0.16, 0.14, 0.2, 0.86, 0.78, 0.58, 0.42, 0.12, -0.4, 0.62);
+          pushBloom(region, 'focal', region.pigmentId, cx + 0.14, cy - 0.12, 0.22, 0.17, -0.4, 0.56, 0.84, 0.46, 0.38, 0.18, 0.6, 0.68);
+          pushBloom(region, 'focal', 'quinacridone_gold', cx - 0.22, cy - 0.06, 0.2, 0.16, 0.35, 0.52, 0.86, 0.4, 0.36, 0.22, 2.2, 0.64);
+          pushBloom(region, 'accent', 'viridian_sage', cx + 0.22, cy + 0.18, 0.15, 0.12, -0.3, 0.5, 0.84, 0.48, 0.72, 0.26, -1.1, 0.7);
+
+          // Expressive Sample-2 contrasting sage & crimson curved calligraphic sable arcs
           for (let k = 0; k < 3; k++) {
-            const ang = (k / 3) * Math.PI * 2 - 0.5 + compRng.range(-0.2, 0.2);
+            const ang = [-0.55, 2.35, 0.75][k] + compRng.range(-0.2, 0.2);
             wetStrokes.push(
               makeSmoothCurveStroke(
                 wetId++,
                 region.id,
                 region.emotion,
                 moment.position,
-                cx + Math.cos(ang) * 0.16,
-                cy + Math.sin(ang) * 0.13,
+                cx + Math.cos(ang) * 0.18,
+                cy + Math.sin(ang) * 0.14,
                 ang,
-                0.24,
-                0.18 * (k % 2 === 0 ? 1 : -1),
-                0.05,
-                mixRgb(inkRgb, washRgb, 0.35),
+                0.38,
+                0.2 * (k % 2 === 0 ? 1 : -1),
+                0.06,
+                k === 0 ? hexToRgb(pal.accents[0]) : inkRgb,
                 washRgb,
-                0.024,
-                0.44,
+                0.028,
+                0.48,
                 0.82,
-                region.startT + 0.26 + k * 0.06,
-                Math.min(0.86, region.endT),
-                texRng
+                region.startT + 0.24 + k * 0.06,
+                Math.min(0.88, region.endT),
+                texRng,
+                true
               )
             );
           }
-          // Generous multi-directional joyful watercolor spray
-          pushSplatterCloud(region, cx, cy, 0.34, 240);
+          pushDrip(region, cx - 0.06, cy + 0.1, 0.22, 0.006, deepRgb, 0.36, 0.15);
+          pushSplatterCloud(region, cx, cy, 0.44, 340);
         } else {
-          pushBloom(region, 'focal', region.pigmentId, cx, cy, 0.14, 0.11, compRng.range(-0.6, 0.6), 0.54, 0.82, 0.48, 0.44, 0.1);
-          pushSplatterCloud(region, cx, cy, 0.25, 110);
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: cx - 0.22, y: cy + 0.14 },
+            { x: cx, y: cy - 0.04 },
+            { x: cx + 0.28, y: cy - 0.18 },
+            0.24,
+            0.3,
+            0.46,
+            0.86,
+            1,
+            0.44,
+            0.44,
+            0.2,
+            0.44,
+            0.08
+          );
+          pushBloom(region, 'focal', region.pigmentId, cx, cy, 0.2, 0.15, compRng.range(-0.6, 0.6), 0.56, 0.82, 0.5, 0.42, 0.14, 0.3, 0.68);
+          pushSplatterCloud(region, cx, cy, 0.32, 140);
         }
         break;
       }
 
       case 'labyrinth': {
-        // Tight, knotted, looping nervous center with high capillary friction & tangled circular filaments!
-        // ZERO wide serene washes, ZERO dandelion halos!
+        // Cy Twombly / Zao Wou-Ki turbulent anxious storm:
+        // Deeply layered overlapping stormy washes spanning 55-70% of canvas + dense sweeping
+        // calligraphic loops + scumbled dry-brush tension + nervous tangled ink currents!
+        if (idx === 0) {
+          // Brooding sweeping storm under-wash coiling across center
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: 0.06, y: 0.64 },
+            { x: 0.46, y: 0.22 },
+            { x: 0.92, y: 0.58 },
+            0.28,
+            0.26,
+            0.42,
+            0.72,
+            1,
+            0.76,
+            0.78,
+            0.28,
+            0.62,
+            0
+          );
+          pushFlatWash(
+            region,
+            deepPigment,
+            { x: 0.86, y: 0.34 },
+            { x: 0.46, y: 0.78 },
+            { x: 0.14, y: 0.42 },
+            0.22,
+            0.2,
+            0.52,
+            0.62,
+            -1,
+            0.84,
+            0.82,
+            0.32,
+            0.68,
+            0.14
+          );
+        }
         const eddyCount = idx === 0 ? 3 : 2;
         for (let k = 0; k < eddyCount; k++) {
           const ang = (k / eddyCount) * Math.PI * 2 + compRng.range(-0.4, 0.4);
-          const dist = compRng.range(0.03, 0.11);
+          const dist = compRng.range(0.05, 0.16);
           pushBloom(
             region,
             k === 0 ? 'pool' : 'focal',
-            k % 2 === 0 ? region.pigmentId : altPigment,
+            k % 2 === 0 ? region.pigmentId : deepPigment,
             cx + Math.cos(ang) * dist,
             cy + Math.sin(ang) * dist,
-            0.09,
-            0.082,
+            0.14,
+            0.115,
             compRng.range(-0.8, 0.8),
-            0.54,
-            0.56,
+            0.58,
+            0.58,
             0.88,
-            0.74,
-            k * 0.1
+            0.78,
+            k * 0.1,
+            ang,
+            0.82
           );
         }
 
-        // Knotted looping wet stroke curving inward
+        // Scumbled dry-brush tension drags cutting across the turbulent eddies
+        const [ds, dc, de] = fitCurveWithinMargin(
+          [
+            { x: cx - 0.24, y: cy + 0.12 },
+            { x: cx + 0.02, y: cy - 0.08 },
+            { x: cx + 0.24, y: cy - 0.06 },
+          ],
+          0.08
+        );
+        dryBrushes.push({
+          id: dryId++,
+          regionId: region.id,
+          emotion: region.emotion,
+          arcPosition: moment.position,
+          start: ds,
+          control: dc,
+          end: de,
+          color: inkRgb,
+          widthNorm: 0.052,
+          bristles: 15,
+          opacity: 0.34,
+          startT: region.startT + 0.24,
+          endT: Math.min(0.86, region.endT),
+          seed: texRng.int(1, 1_000_000),
+        });
+
+        // Bold sweeping calligraphic loops + fine tangled Cy Twombly ink currents
         wetStrokes.push(
           makeSmoothCurveStroke(
             wetId++,
@@ -1599,38 +2395,37 @@ export function directComposition(
             cx,
             cy,
             compRng.range(-Math.PI, Math.PI),
-            0.22,
+            0.38,
             0.26 * (idx % 2 === 0 ? 1 : -1),
-            0.1,
+            0.11,
             inkRgb,
-            washRgb,
-            0.018,
-            0.4,
+            deepRgb,
+            0.022,
+            0.48,
             0.66,
-            region.startT + 0.25,
+            region.startT + 0.24,
             Math.min(0.84, region.endT),
-            texRng
+            texRng,
+            true
           )
         );
-
-        // Tangled curving/looping nervous ink threads spiraling tightly around the anxious knot!
-        const loopCount = idx === 0 ? 7 : 4;
+        const loopCount = idx === 0 ? 9 : 5;
         for (let k = 0; k < loopCount; k++) {
           const startAng = compRng.range(0, Math.PI * 2);
-          const sweep = compRng.range(2.2, 4.2) * (k % 2 === 0 ? 1 : -1);
-          const rStart = compRng.range(0.05, 0.14);
-          const rEnd = compRng.range(0.08, 0.2);
-          const lcx = cx + compRng.range(-0.07, 0.07);
-          const lcy = cy + compRng.range(-0.07, 0.07);
+          const sweep = compRng.range(2.4, 4.6) * (k % 2 === 0 ? 1 : -1);
+          const rStart = compRng.range(0.06, 0.2);
+          const rEnd = compRng.range(0.12, 0.3);
+          const lcx = cx + compRng.range(-0.1, 0.1);
+          const lcy = cy + compRng.range(-0.09, 0.09);
           const steps = 18;
           const rawLoop: Point2D[] = [];
           for (let s = 0; s <= steps; s++) {
             const u = s / steps;
             const a = startAng + sweep * u;
-            const rad = rStart + (rEnd - rStart) * u + Math.sin(u * Math.PI * 4) * 0.012;
+            const rad = rStart + (rEnd - rStart) * u + Math.sin(u * Math.PI * 4) * 0.015;
             rawLoop.push({
               x: lcx + Math.cos(a) * rad,
-              y: lcy + Math.sin(a) * rad * 0.88,
+              y: lcy + Math.sin(a) * rad * 0.86,
             });
           }
           tendrils.push({
@@ -1639,16 +2434,16 @@ export function directComposition(
             emotion: region.emotion,
             arcPosition: moment.position,
             direction: 'trembling',
-            spine: fitCurveWithinMargin(rawLoop, 0.1),
+            spine: fitCurveWithinMargin(rawLoop, 0.07),
             crownIndex: rawLoop.length - 1,
             inkColor: k % 3 === 0 ? hexToRgb(pal.accents[0]) : inkRgb,
             haloColor: haloRgb,
-            stemWidthNorm: 0.0021,
-            haloRadiusNorm: 0.004, // ZERO dandelion halos in labyrinth!
+            stemWidthNorm: 0.0022,
+            haloRadiusNorm: 0.004,
             haloOpacity: 0,
             hasWisps: false,
-            startT: clamp(region.startT + 0.28 + k * 0.035, 0.3, 0.76),
-            endT: Math.min(0.94, region.endT + 0.06),
+            startT: clamp(region.startT + 0.26 + k * 0.03, 0.28, 0.78),
+            endT: Math.min(0.95, region.endT + 0.06),
             seed: texRng.int(1, 1_000_000),
           });
         }
@@ -1656,15 +2451,53 @@ export function directComposition(
       }
 
       case 'constellation': {
-        // 6..9 crisp separated floating wash-points suspended across wide untouched sky!
-        // Enforce strict minimum distance between points so they read unmistakably as a constellation!
+        // Paul Klee / Zao Wou-Ki nocturnal cosmos:
+        // Sweeping twilight nebula veil diagonally across the sheet, illuminated by varied-scale
+        // glowing watercolor orbs, feathery spore halos, fine starlight mist & delicate threads!
+        if (idx === 0) {
+          // Deep luminous twilight nebula sweep bleeding diagonally off corners
+          pushFlatWash(
+            region,
+            'twilight_ultramarine',
+            { x: -0.14, y: 0.86 },
+            { x: 0.46, y: 0.44 },
+            { x: 1.12, y: 0.08 },
+            0.42,
+            0.36,
+            0.34,
+            0.94,
+            0,
+            0.22,
+            0.84,
+            0.2,
+            0.4,
+            0
+          );
+          pushFlatWash(
+            region,
+            'phthalo_teal',
+            { x: 0.08, y: 0.76 },
+            { x: 0.56, y: 0.52 },
+            { x: 1.08, y: 0.28 },
+            0.24,
+            0.26,
+            0.26,
+            0.94,
+            1,
+            0.24,
+            0.52,
+            0.16,
+            0.34,
+            0.12
+          );
+        }
         const ptsForRegion = idx === 0 ? 4 : 3;
         const localPoints: Point2D[] = [];
         for (let k = 0; k < ptsForRegion; k++) {
           let chosen: Point2D | null = null;
           for (let attempt = 0; attempt < 28; attempt++) {
-            const px = clamp(cx + compRng.range(-0.22, 0.22), 0.12, 0.88);
-            const py = clamp(cy + compRng.range(-0.24, 0.24), 0.12, 0.84);
+            const px = clamp(cx + compRng.range(-0.26, 0.26), 0.1, 0.9);
+            const py = clamp(cy + compRng.range(-0.26, 0.26), 0.1, 0.86);
             const tooClose = constellationCenters.some((c) => Math.hypot(c.x - px, c.y - py) < 0.145);
             if (!tooClose) {
               chosen = { x: px, y: py };
@@ -1675,19 +2508,35 @@ export function directComposition(
           constellationCenters.push(chosen);
           localPoints.push(chosen);
 
-          const ptR = compRng.range(0.038, 0.064);
-          const ptPigment = k === 0 ? region.pigmentId : k === 1 ? altPigment : accentPigment;
-          pushBloom(region, k === 0 ? 'pool' : 'focal', ptPigment, chosen.x, chosen.y, ptR, ptR * compRng.range(0.88, 1.12), compRng.range(-0.5, 0.5), 0.64, 0.84, 0.42, 0.72, k * 0.12, 9);
+          const ptR = compRng.range(0.042, 0.078);
+          const ptPigment = k === 0 ? region.pigmentId : k === 1 ? accentPigment : altPigment;
+          pushBloom(
+            region,
+            k === 0 ? 'pool' : 'focal',
+            ptPigment,
+            chosen.x,
+            chosen.y,
+            ptR,
+            ptR * compRng.range(0.86, 1.14),
+            compRng.range(-0.5, 0.5),
+            0.7,
+            0.84,
+            0.46,
+            0.74,
+            0.14 + k * 0.1,
+            undefined,
+            0.5,
+            9
+          );
 
-          // Delicate ethereal spore puff floating at select constellation stars
           if (k < 2) {
-            const stemH = compRng.range(0.09, 0.16);
+            const stemH = compRng.range(0.11, 0.19);
             const pts = fitCurveWithinMargin(
               Array.from({ length: 8 }, (_, s) => {
                 const u = s / 7;
-                return { x: chosen!.x + Math.sin(u * Math.PI) * 0.008, y: chosen!.y + stemH * u };
+                return { x: chosen!.x + Math.sin(u * Math.PI) * 0.01, y: chosen!.y + stemH * u };
               }),
-              0.08
+              0.06
             );
             tendrils.push({
               id: tendrilId++,
@@ -1700,42 +2549,114 @@ export function directComposition(
               inkColor: inkRgb,
               haloColor: haloRgb,
               stemWidthNorm: 0.0018,
-              haloRadiusNorm: 0.028,
-              haloOpacity: 0.38,
+              haloRadiusNorm: 0.032,
+              haloOpacity: 0.42,
               hasWisps: true,
-              startT: clamp(region.startT + 0.32 + k * 0.08, 0.35, 0.78),
-              endT: Math.min(0.94, region.endT),
+              startT: clamp(region.startT + 0.34 + k * 0.08, 0.36, 0.78),
+              endT: Math.min(0.95, region.endT),
               seed: texRng.int(1, 1_000_000),
             });
           }
         }
-        // Fine starry pigment dust suspended lightly around constellation nodes
         for (const p of localPoints) {
-          pushSplatterCloud(region, p.x, p.y, 0.11, 16);
+          pushSplatterCloud(region, p.x, p.y, 0.15, 22);
         }
         break;
       }
 
       case 'fracture': {
-        // Two severed halves split sharply by an unpainted dry-paper fissure (enforced at pixel level!)
+        // Clyfford Still / Franz Kline monumental split:
+        // Two massive edge-bleeding deeply layered fields spanning left & right edges, violently
+        // torn apart by a stark raw cotton-paper diagonal fissure lined with dark capillary rims!
         const isLeftHalf = cx < 0.5;
-        const sideOffset = isLeftHalf ? -0.05 : 0.05;
-        pushBloom(region, 'focal', region.pigmentId, cx + sideOffset, cy, 0.19, 0.2, compRng.range(-0.25, 0.25), 0.64, 0.58, 0.88, 0.8, 0);
-        pushBloom(region, 'pool', altPigment, isLeftHalf ? 0.4 : 0.61, cy + compRng.range(-0.08, 0.08), 0.11, 0.13, compRng.range(-0.3, 0.3), 0.76, 0.52, 0.94, 0.82, 0.2);
+        if (isLeftHalf) {
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: -0.14, y: 0.24 },
+            { x: 0.2, y: 0.46 },
+            { x: 0.54, y: 0.74 },
+            0.44,
+            0.38,
+            0.58,
+            0.64,
+            1,
+            0.84,
+            0.8,
+            0.26,
+            0.62,
+            0
+          );
+          pushFlatWash(
+            region,
+            deepPigment,
+            { x: -0.1, y: 0.76 },
+            { x: 0.22, y: 0.64 },
+            { x: 0.5, y: 0.52 },
+            0.32,
+            0.26,
+            0.72,
+            0.54,
+            -1,
+            0.9,
+            0.84,
+            0.3,
+            0.68,
+            0.14
+          );
+          pushBloom(region, 'pool', deepPigment, 0.38, cy, 0.2, 0.22, -0.2, 0.8, 0.54, 0.94, 0.84, 0.2, 0, 0.82);
+          pushDrip(region, 0.43, cy + 0.08, 0.24, 0.006, deepRgb, 0.44, 0.25);
+        } else {
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: 1.14, y: 0.72 },
+            { x: 0.8, y: 0.5 },
+            { x: 0.46, y: 0.28 },
+            0.44,
+            0.38,
+            0.58,
+            0.64,
+            -1,
+            0.84,
+            0.8,
+            0.26,
+            0.62,
+            0
+          );
+          pushFlatWash(
+            region,
+            deepPigment,
+            { x: 1.1, y: 0.26 },
+            { x: 0.78, y: 0.38 },
+            { x: 0.5, y: 0.52 },
+            0.32,
+            0.26,
+            0.72,
+            0.54,
+            1,
+            0.9,
+            0.84,
+            0.3,
+            0.68,
+            0.14
+          );
+          pushBloom(region, 'pool', deepPigment, 0.62, cy, 0.2, 0.22, 0.2, 0.8, 0.54, 0.94, 0.84, 0.2, Math.PI, 0.82);
+          pushDrip(region, 0.57, cy + 0.06, 0.22, 0.006, deepRgb, 0.44, 0.25);
+        }
 
-        // Broken dry-brush edges pulling sharply away from the dry-paper tear
         for (let k = 0; k < 2; k++) {
-          const edgeX = isLeftHalf ? 0.42 : 0.58;
+          const edgeX = isLeftHalf ? 0.44 : 0.56;
           const outDir = isLeftHalf ? Math.PI + compRng.range(-0.35, 0.35) : compRng.range(-0.35, 0.35);
-          const len = compRng.range(0.18, 0.28);
-          const sy = clamp(cy + (k === 0 ? -0.1 : 0.1), 0.2, 0.8);
+          const len = compRng.range(0.24, 0.38);
+          const sy = clamp(cy + (k === 0 ? -0.14 : 0.14), 0.18, 0.82);
           const [s, c, e] = fitCurveWithinMargin(
             [
               { x: edgeX, y: sy },
               { x: edgeX + Math.cos(outDir) * len * 0.5, y: sy + Math.sin(outDir) * len * 0.5 + 0.03 },
               { x: edgeX + Math.cos(outDir) * len, y: sy + Math.sin(outDir) * len },
             ],
-            0.09
+            0.06
           );
           dryBrushes.push({
             id: dryId++,
@@ -1746,52 +2667,217 @@ export function directComposition(
             control: c,
             end: e,
             color: inkRgb,
-            widthNorm: compRng.range(0.036, 0.055),
-            bristles: 14,
-            opacity: 0.36,
+            widthNorm: compRng.range(0.044, 0.068),
+            bristles: 15,
+            opacity: 0.4,
             startT: clamp(region.startT + 0.3 + k * 0.08, 0.34, 0.74),
             endT: Math.min(0.9, region.endT),
             seed: texRng.int(1, 1_000_000),
           });
         }
-        pushSplatterCloud(region, cx, cy, 0.18, 38);
+        pushSplatterCloud(region, cx, cy, 0.24, 52);
         break;
       }
 
       case 'passage':
       default: {
-        // Distinct sequential phases moving cleanly Left -> Center -> Right!
-        // Respects each phase's own emotion/state character with ZERO irrelevant flower tendrils!
+        // Frankenthaler / Zao Wou-Ki Monumental Panoramic Narrative (DIRECTLY FIXING "3 floating dabs"!):
+        // Sweeping unified atmospheric ground + interlocking edge-bleeding territories + 4-stop chiaroscuro
+        // value contrast + lost-and-found edges + expressive calligraphic rhythm!
+        const isLeftSlot = cx < 0.36;
+        const isRightSlot = cx > 0.64;
         const isAnxiousPhase = region.emotion === 'anxiety' || region.state === 'overwhelm';
         const isFrustratedPhase = region.emotion === 'frustration' || region.state === 'tension';
-        const isCalmPhase = region.emotion === 'calm' || region.state === 'stillness' || region.state === 'relief';
+        const isCalmPhase =
+          region.emotion === 'calm' || region.state === 'stillness' || region.state === 'relief';
         const isFatiguePhase = region.state === 'fatigue';
 
-        if (moment.motif === 'work-rhythm') {
-          // Soft warm ochre ground wash behind the rhythmic work strokes (rendered in motif block below)
-          pushBloom(region, 'atmosphere', region.pigmentId, cx, cy, 0.15, 0.16, 0.05, 0.34, 0.82, 0.36, 0.52, 0);
-        } else if (isCalmPhase) {
-          // Broad, quiet, airy horizontal opening wash
-          pushBloom(region, 'atmosphere', region.pigmentId, cx, cy, 0.21, 0.11, 0.02, 0.42, 0.94, 0.22, 0.52, 0);
-          if (idx === regions.length - 1) {
-            // Faint warm home/peace accent glow tucked softly at the far edge
-            pushBloom(region, 'accent', accentPigment, clamp(cx + 0.07, 0.15, 0.88), cy + 0.03, 0.08, 0.07, 0, 0.38, 0.92, 0.2, 0.38, 0.26);
-          }
-        } else if (isFatiguePhase) {
-          // Concentrated heavy-yet-soft settled deep blue pool at center
-          pushBloom(region, 'pool', region.pigmentId, cx, cy, 0.125, 0.105, -0.08, 0.68, 0.84, 0.44, 0.68, 0);
-          pushBloom(region, 'atmosphere', altPigment, cx + 0.02, cy - 0.02, 0.16, 0.12, 0, 0.32, 0.92, 0.24, 0.56, 0.2);
+        // 1. Overarching panoramic atmospheric ground veil on the first painted region to unite the sheet!
+        if (idx === 0) {
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: -0.14, y: 0.64 },
+            { x: 0.48, y: 0.5 },
+            { x: 1.14, y: 0.44 },
+            0.44,
+            0.38,
+            0.2,
+            0.96,
+            0,
+            0.14,
+            0.52,
+            0.22,
+            0.44,
+            0
+          );
+        }
+
+        // 2. Sculptural edge-bleeding territory wash for THIS phase (NEVER a tiny isolated round dot!)
+        if (isLeftSlot) {
+          // Enters monumentally off the left edge and sweeps organically toward center-sheet
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: -0.14, y: cy + 0.14 },
+            { x: 0.14, y: cy - 0.04 },
+            { x: 0.46, y: cy + 0.02 },
+            0.42,
+            0.26,
+            isCalmPhase ? 0.38 : 0.5,
+            isAnxiousPhase || isFrustratedPhase ? 0.64 : 0.86,
+            1,
+            isAnxiousPhase || isFrustratedPhase ? 0.78 : 0.46,
+            0.66,
+            0.24,
+            0.58,
+            0.04
+          );
+          pushBloom(
+            region,
+            'focal',
+            altPigment,
+            cx - 0.02,
+            cy + 0.02,
+            0.22,
+            0.18,
+            -0.24,
+            0.54,
+            isAnxiousPhase || isFrustratedPhase ? 0.62 : 0.84,
+            0.56,
+            0.7,
+            0.14,
+            0.35,
+            0.76
+          );
+        } else if (isRightSlot) {
+          // Opens expansively from center-right and spills luminously off the right edge!
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: 0.54, y: cy + 0.08 },
+            { x: 0.82, y: cy - 0.08 },
+            { x: 1.16, y: cy - 0.02 },
+            0.28,
+            0.46,
+            isCalmPhase ? 0.4 : 0.52,
+            isAnxiousPhase || isFrustratedPhase ? 0.62 : 0.9,
+            -1,
+            isAnxiousPhase || isFrustratedPhase ? 0.8 : 0.38,
+            0.58,
+            0.22,
+            0.52,
+            0.06
+          );
+          pushBloom(
+            region,
+            isCalmPhase ? 'atmosphere' : 'focal',
+            altPigment,
+            cx + 0.04,
+            cy,
+            0.25,
+            0.19,
+            0.18,
+            isCalmPhase ? 0.42 : 0.56,
+            isCalmPhase ? 0.92 : 0.84,
+            0.4,
+            0.62,
+            0.16,
+            Math.PI * 0.75,
+            0.72
+          );
+          // Warm glowing accent wash tucked softly toward the far right light
+          pushBloom(
+            region,
+            'accent',
+            accentPigment,
+            clamp(cx + 0.1, 0.65, 0.94),
+            cy - 0.08,
+            0.16,
+            0.12,
+            -0.18,
+            0.42,
+            0.9,
+            0.26,
+            0.44,
+            0.28,
+            -Math.PI * 0.3,
+            0.6
+          );
+        } else {
+          // Sculptural central transition mass interlocking wet-into-wet with left & right!
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: 0.26, y: cy + 0.14 },
+            { x: 0.5, y: cy - 0.06 },
+            { x: 0.76, y: cy + 0.04 },
+            0.24,
+            0.3,
+            0.52,
+            isFatiguePhase ? 0.86 : 0.82,
+            1,
+            0.54,
+            0.7,
+            0.22,
+            0.54,
+            0.06
+          );
+          pushBloom(
+            region,
+            'focal',
+            altPigment,
+            cx,
+            cy,
+            0.22,
+            0.17,
+            -0.16,
+            0.58,
+            0.82,
+            0.52,
+            0.72,
+            0.16,
+            -Math.PI * 0.45,
+            0.78
+          );
+        }
+
+        // 3. Deep Chiaroscuro Anchor + Expressive Phase-Specific Brushwork (Zao Wou-Ki / Wu Guanzhong)
+        if (isFatiguePhase) {
+          pushBloom(region, 'pool', deepPigment, cx - 0.02, cy + 0.05, 0.16, 0.11, -0.08, 0.74, 0.8, 0.56, 0.8, 0.24, -Math.PI * 0.5, 0.74);
+          pushDrip(region, cx - 0.03, cy + 0.08, 0.16, 0.005, deepRgb, 0.32, 0.25);
         } else if (isAnxiousPhase) {
-          // Tight high-capillary stormy cluster + short nervous filaments inside this territory ONLY
-          pushBloom(region, 'focal', region.pigmentId, cx, cy, 0.13, 0.12, -0.22, 0.58, 0.58, 0.84, 0.72, 0);
-          pushBloom(region, 'pool', altPigment, cx - 0.03, cy + 0.04, 0.085, 0.08, 0.15, 0.7, 0.54, 0.88, 0.76, 0.18);
-          for (let k = 0; k < 3; k++) {
-            const ang = compRng.range(-Math.PI * 0.75, -Math.PI * 0.15);
-            const rawLoop = Array.from({ length: 12 }, (_, s) => {
-              const u = s / 11;
+          pushBloom(region, 'pool', deepPigment, cx, cy + 0.02, 0.14, 0.12, -0.25, 0.78, 0.54, 0.88, 0.82, 0.2, -0.4, 0.84);
+          wetStrokes.push(
+            makeSmoothCurveStroke(
+              wetId++,
+              region.id,
+              region.emotion,
+              moment.position,
+              cx,
+              cy,
+              -0.45,
+              0.3,
+              0.24,
+              0.1,
+              inkRgb,
+              deepRgb,
+              0.02,
+              0.5,
+              0.66,
+              region.startT + 0.24,
+              Math.min(0.86, region.endT),
+              texRng,
+              true
+            )
+          );
+          for (let k = 0; k < 4; k++) {
+            const ang = compRng.range(-Math.PI * 0.8, -Math.PI * 0.1);
+            const rawLoop = Array.from({ length: 14 }, (_, s) => {
+              const u = s / 13;
               return {
-                x: cx + (k - 1) * 0.045 + Math.cos(ang) * 0.14 * u + Math.sin(u * Math.PI * 3.2) * 0.014,
-                y: cy + 0.05 + Math.sin(ang) * 0.14 * u + Math.cos(u * Math.PI * 2.5) * 0.01,
+                x: cx + (k - 1.5) * 0.045 + Math.cos(ang) * 0.2 * u + Math.sin(u * Math.PI * 3.4) * 0.016,
+                y: cy + 0.06 + Math.sin(ang) * 0.18 * u + Math.cos(u * Math.PI * 2.5) * 0.012,
               };
             });
             tendrils.push({
@@ -1800,7 +2886,7 @@ export function directComposition(
               emotion: region.emotion,
               arcPosition: moment.position,
               direction: 'trembling',
-              spine: fitCurveWithinMargin(rawLoop, 0.08),
+              spine: fitCurveWithinMargin(rawLoop, 0.07),
               crownIndex: rawLoop.length - 1,
               inkColor: inkRgb,
               haloColor: haloRgb,
@@ -1808,20 +2894,20 @@ export function directComposition(
               haloRadiusNorm: 0.004,
               haloOpacity: 0,
               hasWisps: false,
-              startT: clamp(region.startT + 0.28 + k * 0.05, 0.3, 0.78),
+              startT: clamp(region.startT + 0.28 + k * 0.045, 0.3, 0.78),
               endT: Math.min(0.92, region.endT),
               seed: texRng.int(1, 1_000_000),
             });
           }
         } else if (isFrustratedPhase) {
-          pushBloom(region, 'focal', region.pigmentId, cx, cy, 0.15, 0.11, -0.45, 0.62, 0.52, 0.88, 0.78, 0);
+          pushBloom(region, 'pool', deepPigment, cx, cy, 0.16, 0.12, -0.46, 0.8, 0.5, 0.9, 0.84, 0.2, -0.46, 0.84);
           const [s, c, e] = fitCurveWithinMargin(
             [
-              { x: cx - 0.11, y: cy + 0.08 },
+              { x: cx - 0.16, y: cy + 0.12 },
               { x: cx + 0.01, y: cy - 0.03 },
-              { x: cx + 0.12, y: cy - 0.09 },
+              { x: cx + 0.18, y: cy - 0.12 },
             ],
-            0.09
+            0.07
           );
           dryBrushes.push({
             id: dryId++,
@@ -1832,39 +2918,102 @@ export function directComposition(
             control: c,
             end: e,
             color: inkRgb,
-            widthNorm: 0.044,
-            bristles: 14,
-            opacity: 0.34,
+            widthNorm: 0.056,
+            bristles: 15,
+            opacity: 0.38,
             startT: region.startT + 0.26,
             endT: Math.min(0.88, region.endT),
             seed: texRng.int(1, 1_000_000),
           });
-        } else {
-          // Luminous expressive focal wash honoring the moment's own pigment
-          pushBloom(region, 'focal', region.pigmentId, cx, cy, 0.16, 0.135, compRng.range(-0.22, 0.22), 0.54, 0.84, 0.42, 0.56, 0);
-          pushBloom(region, 'atmosphere', altPigment, cx + 0.03, cy - 0.02, 0.19, 0.145, compRng.range(-0.15, 0.15), 0.32, 0.9, 0.26, 0.48, 0.2);
-          if (region.emotion === 'excitement' || region.emotion === 'joy') {
-            pushSplatterCloud(region, cx, cy, 0.16, 48);
+        } else if (!isCalmPhase) {
+          // Deep mineral focal accent + lyrical calligraphic gesture unifying the wash
+          pushBloom(
+            region,
+            'pool',
+            deepPigment,
+            cx + compRng.range(-0.05, 0.05),
+            cy + compRng.range(-0.04, 0.04),
+            0.12,
+            0.095,
+            compRng.range(-0.4, 0.4),
+            0.72,
+            0.76,
+            0.58,
+            0.68,
+            0.22,
+            compRng.range(-Math.PI, Math.PI),
+            0.72
+          );
+          wetStrokes.push(
+            makeSmoothCurveStroke(
+              wetId++,
+              region.id,
+              region.emotion,
+              moment.position,
+              cx,
+              cy - 0.02,
+              compRng.range(-0.55, 0.35),
+              0.34,
+              compRng.range(0.12, 0.22) * (idx % 2 === 0 ? 1 : -1),
+              0.05,
+              mixRgb(inkRgb, deepRgb, 0.4),
+              washRgb,
+              0.022,
+              0.42,
+              0.82,
+              region.startT + 0.28,
+              Math.min(0.88, region.endT),
+              texRng,
+              true
+            )
+          );
+          if (region.emotion === 'excitement' || region.emotion === 'joy' || region.emotion === 'wonder') {
+            pushSplatterCloud(region, cx, cy, 0.24, 65);
           }
+        } else {
+          // Quiet horizontal calligraphic breeze accent across calm opening
+          wetStrokes.push(
+            makeSmoothCurveStroke(
+              wetId++,
+              region.id,
+              region.emotion,
+              moment.position,
+              cx + 0.02,
+              cy + 0.04,
+              -0.06,
+              0.36,
+              0.06,
+              0.03,
+              mixRgb(inkRgb, washRgb, 0.55),
+              washRgb,
+              0.016,
+              0.28,
+              0.9,
+              region.startT + 0.3,
+              Math.min(0.88, region.endT),
+              texRng,
+              true
+            )
+          );
         }
         break;
       }
     }
 
     // =========================================================================
-    // WEAVE ABSTRACT LIFE MOTIFS (NON-LITERAL PAINTERLY MARKS) INTO THIS REGION
+    // ABSTRACT LIFE MOTIFS (SCULPTURAL FINE-ART ACCENTS)
     // =========================================================================
     if (moment.motif && compositionId !== 'stillness') {
       switch (moment.motif) {
         case 'work-rhythm': {
-          // 5 organically hand-brushed rhythmic vertical/tilted ochre brushstrokes (Cy Twombly / Agnes Martin cadence)
+          // 5 expressive, hand-brushed calligraphic ochre/umber verticals echoing steady hours of focus
           const barCount = 5;
-          const barSpacing = 0.034;
-          const startX = clamp(cx - ((barCount - 1) * barSpacing) * 0.5, 0.11, 0.72);
+          const barSpacing = 0.042;
+          const startX = clamp(cx - ((barCount - 1) * barSpacing) * 0.5, 0.08, 0.72);
           for (let b = 0; b < barCount; b++) {
-            const bx = startX + b * barSpacing + compRng.range(-0.004, 0.004);
-            const by = cy + compRng.range(-0.025, 0.025);
-            const barH = 0.15 + compRng.range(0, 0.085);
+            const bx = startX + b * barSpacing + compRng.range(-0.005, 0.005);
+            const by = cy + compRng.range(-0.03, 0.03);
+            const barH = 0.22 + compRng.range(0, 0.12);
             wetStrokes.push(
               makeSmoothCurveStroke(
                 wetId++,
@@ -1873,18 +3022,19 @@ export function directComposition(
                 moment.position,
                 bx,
                 by,
-                -Math.PI * 0.47 + compRng.range(-0.06, 0.06),
+                -Math.PI * 0.47 + compRng.range(-0.07, 0.07),
                 barH,
-                0.05 * (b % 2 === 0 ? 1 : -1),
-                0,
-                concentratePigment(washRgb, 0.14),
+                0.06 * (b % 2 === 0 ? 1 : -1),
+                0.02,
+                concentratePigment(washRgb, 0.2),
                 washRgb,
-                0.019 + compRng.range(-0.003, 0.004),
-                0.44 + compRng.range(-0.06, 0.06),
-                0.82,
-                clamp(region.startT + 0.1 + b * 0.045, 0.08, 0.72),
-                Math.min(0.84, region.endT),
-                texRng
+                0.02 + compRng.range(-0.003, 0.005),
+                0.46 + compRng.range(-0.06, 0.06),
+                0.8,
+                clamp(region.startT + 0.12 + b * 0.04, 0.08, 0.72),
+                Math.min(0.86, region.endT),
+                texRng,
+                true
               )
             );
           }
@@ -1892,77 +3042,75 @@ export function directComposition(
         }
 
         case 'family-warmth': {
-          // Broad tranquil welcoming outer halo + soft nested warm washes around a glowing hearth center
-          pushBloom(region, 'atmosphere', 'viridian_sage', cx - 0.02, cy + 0.02, 0.17, 0.115, 0.04, 0.24, 0.94, 0.18, 0.42, 0.06);
-          pushBloom(region, 'focal', 'rose_madder', cx + 0.01, cy, 0.11, 0.095, 0.08, 0.46, 0.88, 0.3, 0.34, 0.14);
-          pushBloom(region, 'pool', 'quinacridone_gold', cx + 0.02, cy - 0.01, 0.065, 0.06, 0, 0.56, 0.86, 0.26, 0.28, 0.24);
+          // Lush nested warm hearth glazes blooming softly around the right/center home glow
+          pushBloom(region, 'focal', 'rose_madder', cx, cy, 0.16, 0.13, 0.08, 0.52, 0.88, 0.34, 0.36, 0.16, Math.PI * 0.4, 0.6);
+          pushBloom(region, 'pool', 'quinacridone_gold', cx + 0.02, cy - 0.01, 0.09, 0.08, 0, 0.62, 0.86, 0.3, 0.3, 0.26, -Math.PI * 0.3, 0.52);
           break;
         }
 
         case 'reading-solitude': {
-          // Softly expanding concentric translucent layers opening outward into ample quiet paper
-          pushBloom(region, 'atmosphere', region.pigmentId, cx, cy, 0.165, 0.145, 0.05, 0.24, 0.94, 0.22, 0.42, 0.16);
-          pushBloom(region, 'atmosphere', region.pigmentId, cx, cy, 0.215, 0.185, -0.04, 0.16, 0.96, 0.16, 0.36, 0.28);
+          // Soft concentric luminous ripples opening outward into quiet breathing rag paper
+          pushBloom(region, 'atmosphere', region.pigmentId, cx, cy, 0.26, 0.21, 0.06, 0.22, 0.95, 0.2, 0.44, 0.18, -Math.PI * 0.4, 0.55);
           break;
         }
 
         case 'missing-someone': {
-          // A poignant distant pale echo wash separated across wide untouched cotton paper
-          const echoX = cx < 0.5 ? clamp(cx + 0.36, 0.62, 0.84) : clamp(cx - 0.36, 0.16, 0.38);
-          const echoY = clamp(cy - 0.18, 0.18, 0.48);
-          pushBloom(region, 'atmosphere', region.pigmentId, echoX, echoY, 0.095, 0.085, 0, 0.28, 0.93, 0.28, 0.64, 0.28);
+          // Distant pale translucent echo resting across an expanse of quiet cotton paper
+          const echoX = cx < 0.5 ? clamp(cx + 0.38, 0.64, 0.86) : clamp(cx - 0.38, 0.14, 0.36);
+          const echoY = clamp(cy - 0.2, 0.16, 0.46);
+          pushBloom(region, 'atmosphere', region.pigmentId, echoX, echoY, 0.13, 0.1, 0.1, 0.3, 0.93, 0.28, 0.68, 0.28, Math.PI * 0.5, 0.62);
           break;
         }
 
         case 'decision-fork': {
-          // Two clean diverging curved strokes splitting apart from a shared origin
           wetStrokes.push(
             makeSmoothCurveStroke(
               wetId++,
               region.id,
               region.emotion,
               moment.position,
-              cx + 0.06,
-              cy - 0.06,
-              -0.65,
-              0.22,
+              cx + 0.08,
+              cy - 0.07,
+              -0.62,
+              0.28,
               -0.14,
               0,
               inkRgb,
               washRgb,
-              0.018,
-              0.42,
+              0.02,
+              0.44,
               0.8,
               region.startT + 0.24,
               Math.min(0.86, region.endT),
-              texRng
+              texRng,
+              true
             ),
             makeSmoothCurveStroke(
               wetId++,
               region.id,
               region.emotion,
               moment.position,
-              cx + 0.06,
-              cy + 0.06,
-              0.65,
-              0.22,
+              cx + 0.08,
+              cy + 0.07,
+              0.62,
+              0.28,
               0.14,
               0,
               mixRgb(inkRgb, washRgb, 0.45),
               washRgb,
-              0.018,
-              0.4,
+              0.02,
+              0.42,
               0.82,
               region.startT + 0.3,
               Math.min(0.88, region.endT),
-              texRng
+              texRng,
+              true
             )
           );
           break;
         }
 
         case 'love-intertwine': {
-          // Paired contrasting translucent pigments gently weaving around each other
           wetStrokes.push(
             makeSmoothCurveStroke(
               wetId++,
@@ -1972,17 +3120,18 @@ export function directComposition(
               cx,
               cy - 0.02,
               -0.18,
-              0.28,
-              0.12,
-              0.09,
+              0.38,
+              0.14,
+              0.1,
               washRgb,
               washRgb,
-              0.022,
+              0.026,
               0.4,
               0.88,
               region.startT + 0.24,
               Math.min(0.86, region.endT),
-              texRng
+              texRng,
+              true
             ),
             makeSmoothCurveStroke(
               wetId++,
@@ -1992,31 +3141,31 @@ export function directComposition(
               cx,
               cy + 0.02,
               -0.18,
-              0.28,
-              -0.12,
-              -0.09,
+              0.38,
+              -0.14,
+              -0.1,
               getPigment(accentPigment).previewRgb,
               washRgb,
-              0.022,
+              0.026,
               0.38,
               0.88,
               region.startT + 0.3,
               Math.min(0.88, region.endT),
-              texRng
+              texRng,
+              true
             )
           );
           break;
         }
 
         case 'interrupted-effort': {
-          // A bold sweeping stroke abruptly cut short by a clean dry break
           const [s, c, e] = fitCurveWithinMargin(
             [
-              { x: cx - 0.14, y: cy + 0.06 },
+              { x: cx - 0.18, y: cy + 0.08 },
               { x: cx - 0.03, y: cy },
-              { x: cx + 0.04, y: cy - 0.04 },
+              { x: cx + 0.06, y: cy - 0.05 },
             ],
-            0.09
+            0.07
           );
           dryBrushes.push({
             id: dryId++,
@@ -2027,9 +3176,9 @@ export function directComposition(
             control: c,
             end: e,
             color: inkRgb,
-            widthNorm: 0.042,
-            bristles: 14,
-            opacity: 0.34,
+            widthNorm: 0.048,
+            bristles: 15,
+            opacity: 0.36,
             startT: region.startT + 0.25,
             endT: Math.min(0.86, region.endT),
             seed: texRng.int(1, 1_000_000),
@@ -2038,34 +3187,49 @@ export function directComposition(
         }
 
         case 'recovery-return': {
-          // Warm gentle color blooming softly back into a pale misted region
-          pushBloom(region, 'atmosphere', 'quinacridone_gold', cx + 0.05, cy - 0.02, 0.13, 0.105, -0.1, 0.34, 0.92, 0.2, 0.34, 0.24);
+          pushBloom(region, 'atmosphere', 'quinacridone_gold', cx + 0.06, cy - 0.03, 0.18, 0.13, -0.1, 0.36, 0.92, 0.22, 0.34, 0.24, -0.4, 0.55);
           break;
         }
 
         case 'uncertainty-mist': {
-          // Soft low-capillary fog dissolving gently into paper
-          pushBloom(region, 'atmosphere', region.pigmentId, cx + 0.03, cy - 0.03, 0.2, 0.16, 0.1, 0.24, 0.97, 0.08, 0.44, 0.2);
+          pushFlatWash(
+            region,
+            region.pigmentId,
+            { x: cx - 0.22, y: cy + 0.08 },
+            { x: cx, y: cy - 0.06 },
+            { x: cx + 0.26, y: cy - 0.02 },
+            0.22,
+            0.28,
+            0.24,
+            0.97,
+            0,
+            0.08,
+            0.46,
+            0.18,
+            0.34,
+            0.16
+          );
           break;
         }
 
         case 'achievement-light': {
-          // Bright concentrated luminous core radiating subtle warm clarity
-          pushBloom(region, 'pool', 'nickel_azo_gold', cx, cy, 0.115, 0.095, -0.12, 0.68, 0.86, 0.32, 0.26, 0.1);
-          pushBloom(region, 'atmosphere', 'starlight_gold', cx, cy, 0.21, 0.15, -0.1, 0.34, 0.95, 0.14, 0.22, 0.22);
+          pushBloom(region, 'pool', 'nickel_azo_gold', cx, cy, 0.15, 0.12, -0.12, 0.72, 0.86, 0.34, 0.26, 0.12, Math.PI * 0.5, 0.62);
+          pushBloom(region, 'atmosphere', 'starlight_gold', cx + 0.05, cy - 0.03, 0.28, 0.18, -0.1, 0.34, 0.95, 0.14, 0.22, 0.22, Math.PI * 0.5, 0.45);
           break;
         }
       }
     }
   });
 
-  // Sort blooms chronologically for smooth Kubelka-Munk optical reveal
+  flatWashes.sort((a, b) => a.startT - b.startT);
   blooms.sort((a, b) => a.startT - b.startT);
 
   const avgGran =
-    blooms.length > 0
-      ? blooms.reduce((acc, b) => acc + b.granulation, 0) / blooms.length
-      : 0.45;
+    blooms.length + flatWashes.length > 0
+      ? (blooms.reduce((acc, b) => acc + b.granulation, 0) +
+          flatWashes.reduce((acc, w) => acc + w.granulation, 0)) /
+        (blooms.length + flatWashes.length)
+      : 0.48;
 
   return {
     seed: textureSeed,
@@ -2078,10 +3242,12 @@ export function directComposition(
     arc,
     regions,
     fracture,
+    flatWashes,
     blooms,
     wetStrokes,
     dryBrushes,
     tendrils,
+    drips,
     splatters,
     paperToothStrength: clamp(0.13 + avgGran * 0.1, 0.12, 0.24),
   };
@@ -2089,7 +3255,7 @@ export function directComposition(
 
 /**
  * Hit-tests a normalized canvas coordinate `(normX, normY)` in `[0, 1]` against the painting's
- * 1..3 `PaintedRegion`s. Returns the closest matching region (preferring tighter/inner regions
+ * 1..3 `PaintedRegion`s. Returns the closest matching region (preferring inner focal regions
  * when nested, e.g. in `embrace`), or `null` when clicking empty cotton paper!
  */
 export function hitTestPaintedRegion(
@@ -2105,16 +3271,15 @@ export function hitTestPaintedRegion(
   let bestScore = Number.POSITIVE_INFINITY;
 
   for (const r of regions) {
-    const rx = Math.max(0.08, r.bounds.rx * 1.15);
-    const ry = Math.max(0.08, r.bounds.ry * 1.15);
+    const rx = Math.max(0.1, r.bounds.rx * 1.12);
+    const ry = Math.max(0.1, r.bounds.ry * 1.12);
     const dx = (normX - r.bounds.cx) / rx;
     const dy = (normY - r.bounds.cy) / ry;
     const ellipDist = Math.hypot(dx, dy);
 
     if (ellipDist <= 1.05) {
-      // Slightly favor smaller/inner focal regions when concentric so inner heart is clickable!
       const areaWeight = Math.sqrt(rx * ry);
-      const score = ellipDist * 0.8 + areaWeight * 0.45;
+      const score = ellipDist * 0.8 + areaWeight * 0.42;
       if (score < bestScore) {
         bestScore = score;
         bestRegion = r;
