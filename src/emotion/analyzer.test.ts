@@ -3,11 +3,12 @@ import { analyzeJournal, EMOTION_LABELS } from './analyzer';
 import { EXAMPLE_DAYS } from './examples';
 import {
   EMOTION_VAD,
+  STATE_VAD,
   computeVadResonance,
   extractPsycholinguisticProfile,
   lemmatizeCandidates,
 } from './psycholinguistics';
-import type { CompositionId, EmotionAnalysis, EmotionId } from './types';
+import type { CompositionId, EmotionAnalysis, EmotionId, ExperientialState } from './types';
 
 const ALL_COMPOSITIONS: CompositionId[] = [
   'horizon',
@@ -130,13 +131,36 @@ function assertValidAnalysis(result: EmotionAnalysis, sourceText: string): void 
   const momentWeightSum = result.moments.reduce((s, m) => s + m.weight, 0);
   expect(momentWeightSum).toBeCloseTo(1, 3);
   expect(result.moments.some((m) => m.role === 'dominant')).toBe(true);
+  // v5 confidence, primaryState, clause event/tone separation, and anti-sycophancy invariants
+  const BANNED_SYCOPHANCY = /light up|unmistakable|clearly feels like|overflowing with/i;
+  expect(result.title).not.toMatch(BANNED_SYCOPHANCY);
+  expect(result.reflection).not.toMatch(BANNED_SYCOPHANCY);
+  expect(typeof result.sarcasmDetected).toBe('boolean');
+  expect(result.confidence).toBeDefined();
+  expect(Number.isNaN(result.confidence!)).toBe(false);
+  expect(result.confidence!).toBeGreaterThanOrEqual(0);
+  expect(result.confidence!).toBeLessThanOrEqual(1);
+  expect(result.primaryState).toBeDefined();
+  expect(result.states).toContain(result.primaryState!);
+
+  for (const score of result.emotions) {
+    expect(score.headline).not.toMatch(BANNED_SYCOPHANCY);
+    expect(score.explanation).not.toMatch(BANNED_SYCOPHANCY);
+  }
   for (const m of result.moments) {
     expect(m.headline).not.toMatch(/[\u2014\u2013]/);
     expect(m.explanation).not.toMatch(/[\u2014\u2013]/);
+    expect(m.headline).not.toMatch(BANNED_SYCOPHANCY);
+    expect(m.explanation).not.toMatch(BANNED_SYCOPHANCY);
     expect(m.position).toBeGreaterThanOrEqual(0);
     expect(m.position).toBeLessThanOrEqual(1);
     expect(m.intensity).toBeGreaterThan(0);
     expect(m.intensity).toBeLessThanOrEqual(1);
+    expect(m.confidence).toBeDefined();
+    expect(m.confidence!).toBeGreaterThanOrEqual(0);
+    expect(m.confidence!).toBeLessThanOrEqual(1);
+    expect(m.eventSummary?.trim().length).toBeGreaterThan(1);
+    expect(m.landingTone?.trim().length).toBeGreaterThan(2);
   }
   if (result.reflectiveQuestion !== undefined) {
     expect(result.reflectiveQuestion).not.toMatch(/[\u2014\u2013]/);
@@ -760,6 +784,259 @@ describe('v3 experiential intelligence, benchmark scenarios, and ArtistCorrectio
     expect(res.suggestedComposition).toBe('horizon');
     expect(res.states).not.toContain('intimacy');
     expect(res.dimensions.connection).toBeLessThan(0.55);
+  });
+});
+
+describe('v4.2 affect-gated motifs, high-resolution bad days, and grounded closing questions (#62, #65)', () => {
+  function assertDistinctMoments(result: EmotionAnalysis, sourceText: string, minMoments = 2): void {
+    expect(result.moments.length).toBeGreaterThanOrEqual(minMoments);
+    expect(result.moments.length).toBeLessThanOrEqual(3);
+    const seenQuotes = new Set<string>();
+    const seenHeadlines = new Set<string>();
+    for (const m of result.moments) {
+      expect(sourceText.includes(m.quote)).toBe(true);
+      const qKey = m.quote.toLowerCase();
+      const hKey = m.headline.toLowerCase();
+      expect(seenQuotes.has(qKey)).toBe(false);
+      expect(seenHeadlines.has(hKey)).toBe(false);
+      seenQuotes.add(qKey);
+      seenHeadlines.add(hKey);
+    }
+  }
+
+  it('affect-gates library/reading cues so stalled library sessions map to interrupted-effort without cozy book questions', () => {
+    const text = 'I sat in the library for four hours and got nothing done.';
+    const res = analyzeJournal(text);
+    assertValidAnalysis(res, text);
+    assertDistinctMoments(res, text, 2);
+
+    expect(res.primary).toBe('frustration');
+    expect(res.motifs).not.toContain('reading-solitude');
+    expect(res.motifs).toContain('interrupted-effort');
+    expect(res.reflectiveQuestion).toBeDefined();
+    expect(res.reflectiveQuestion!.toLowerCase()).not.toContain('pages');
+    expect(res.reflectiveQuestion!.toLowerCase()).not.toContain('what line or quiet feeling');
+    expect(res.reflectiveQuestion!.toLowerCase()).toContain('library');
+  });
+
+  it('surfaces 3 distinct moments on multi-clause angry bad days with ZERO fatigue words', () => {
+    const scopeBusLibrary =
+      'The client changed the entire scope ten minutes before the call, my manager threw me under the bus in front of everyone, and I sat in the library for four hours afterwards getting nothing done.';
+    const res = analyzeJournal(scopeBusLibrary);
+    assertValidAnalysis(res, scopeBusLibrary);
+    assertDistinctMoments(res, scopeBusLibrary, 3);
+
+    expect(res.primary).toBe('frustration');
+    expect(res.motifs).not.toContain('reading-solitude');
+    expect(res.motifs).toContain('interrupted-effort');
+    expect(res.reflectiveQuestion).toBeDefined();
+    expect(res.reflectiveQuestion!.toLowerCase()).not.toContain('pages');
+    expect(res.reflectiveQuestion!.toLowerCase()).not.toContain('what line or quiet feeling');
+    expect(res.reflectiveQuestion!.toLowerCase()).toMatch(/thrown under the bus|library|call/);
+
+    const furiousArg =
+      'We had a furious argument in the afternoon after they refused to listen, moved the goalposts again, and talked over me in front of the room. I walked out with my jaw clenched, completely fed up and irritated.';
+    const argRes = analyzeJournal(furiousArg);
+    assertValidAnalysis(argRes, furiousArg);
+    assertDistinctMoments(argRes, furiousArg, 3);
+    expect(argRes.suggestedComposition).toBe('collision');
+    expect(argRes.reflectiveQuestion!.toLowerCase()).toContain('argument');
+    expect(argRes.reflectiveQuestion!.toLowerCase()).not.toContain('what line or quiet feeling');
+  });
+
+  it('affect-gates family cues so family arguments never tag family-warmth or embrace', () => {
+    const text = 'I argued with my family all evening and slammed the door.';
+    const res = analyzeJournal(text);
+    assertValidAnalysis(res, text);
+    assertDistinctMoments(res, text, 2);
+
+    expect(res.primary).toBe('frustration');
+    expect(res.motifs).not.toContain('family-warmth');
+    expect(res.suggestedComposition).not.toBe('embrace');
+    expect(res.suggestedComposition).toBe('collision');
+    expect(res.reflectiveQuestion!.toLowerCase()).toContain('family');
+    expect(res.reflectiveQuestion!.toLowerCase()).not.toContain('what line or quiet feeling');
+  });
+
+  it('gives high-resolution 2-3 moments and entry-grounded questions across exasperation, anxiety, and lonely grief while preserving 1-moment stillness', () => {
+    const pileup =
+      'Everything kept breaking at work today. Endless circular meetings ate the morning, three hours of careful progress were wiped out by one careless mistake, and the commute home dragged on forever.';
+    const pileupRes = analyzeJournal(pileup);
+    assertValidAnalysis(pileupRes, pileup);
+    assertDistinctMoments(pileupRes, pileup, 3);
+    expect(pileupRes.reflectiveQuestion!.toLowerCase()).toMatch(/meetings|work|commute/);
+    expect(pileupRes.reflectiveQuestion!.toLowerCase()).not.toContain('what line or quiet feeling');
+
+    const spiral =
+      'My mind kept spiraling all morning with knots in my stomach before the deadline. Every email felt urgent, my palms were sweating, and I could not stop rehearsing every single thing that might go wrong.';
+    const spiralRes = analyzeJournal(spiral);
+    assertValidAnalysis(spiralRes, spiral);
+    assertDistinctMoments(spiralRes, spiral, 3);
+    expect(spiralRes.primary).toBe('anxiety');
+    expect(spiralRes.suggestedComposition).toBe('labyrinth');
+    expect(spiralRes.reflectiveQuestion!.toLowerCase()).toMatch(/email|deadline|worry/);
+
+    const heavyGrief =
+      'A heavy grief settled slowly over me all evening, sinking down like rain into cold soil while the house stayed empty.';
+    const griefRes = analyzeJournal(heavyGrief);
+    assertValidAnalysis(griefRes, heavyGrief);
+    assertDistinctMoments(griefRes, heavyGrief, 3);
+    expect(griefRes.suggestedComposition).toBe('descent');
+    expect(griefRes.reflectiveQuestion!.toLowerCase()).toContain('empty house');
+
+    // Brief quiet/still entries keep serene 1-moment minimalism
+    const briefStill = analyzeJournal('Quiet afternoon resting.');
+    assertValidAnalysis(briefStill, 'Quiet afternoon resting.');
+    expect(briefStill.moments).toHaveLength(1);
+  });
+});
+
+describe('v5 affective architecture: sarcasm, negation, Cowen & Keltner states, OARS hedging (#66)', () => {
+  it('detects multi-sentence deadpan sarcasm without leaking joy, excitement, or Bright anticipation', () => {
+    const sarcastic =
+      'Great. Another perfect day where everything went exactly as planned. Absolutely thrilled about the third meeting that could have been an email.';
+    const res = analyzeJournal(sarcastic);
+    assertValidAnalysis(res, sarcastic);
+
+    expect(res.sarcasmDetected).toBe(true);
+    expect(res.primary).toBe('frustration');
+    expect(res.primaryState).toBe('exasperation');
+    expect(res.valence).toBeLessThan(-0.35);
+    expect(res.emotions.some((e) => e.id === 'joy' || e.id === 'excitement')).toBe(false);
+    expect(res.title.toLowerCase()).not.toContain('bright anticipation');
+    expect(res.reflection.toLowerCase()).not.toContain('light up');
+    expect(res.moments.length).toBeGreaterThanOrEqual(2);
+    for (const m of res.moments) {
+      expect(m.state).toBe('exasperation');
+      expect(m.headline.toLowerCase()).not.toContain('bright anticipation');
+      expect(m.landingTone).toContain('exasperation');
+      expect(sarcastic.includes(m.quote)).toBe(true);
+    }
+    expect(res.reflectiveQuestion).toBeDefined();
+    expect(res.reflectiveQuestion!.toLowerCase()).toMatch(/meeting|email/);
+  });
+
+  it('preserves genuine warm enthusiasm without false sarcasm triggers', () => {
+    const controls = [
+      "What a radiant, sunlit morning! My best friend surprised me with warm croissants and we laughed until our ribs hurt walking through the park.",
+      'Oh great, my sister finally landed safely and we are grabbing dinner!',
+      "I'm excited because I got this incredible opportunity to present my project. A little nervous, though I really prepped for my demo and I think it's gonna go well.",
+    ];
+    for (const text of controls) {
+      const res = analyzeJournal(text);
+      assertValidAnalysis(res, text);
+      expect(res.sarcasmDetected).toBe(false);
+      expect(res.valence).toBeGreaterThan(0.15);
+    }
+  });
+
+  it('handles multi-negation without false joy or gratitude', () => {
+    const text = 'Not happy at all, nothing good happened, not grateful';
+    const res = analyzeJournal(text);
+    assertValidAnalysis(res, text);
+
+    expect(res.primary).toBe('melancholy');
+    expect(res.emotions.some((e) => e.id === 'joy')).toBe(false);
+    expect(res.emotions.some((e) => e.id === 'gratitude')).toBe(false);
+    expect(res.valence).toBeLessThan(-0.3);
+  });
+
+  it('separates all widened Cowen & Keltner experiential states (including anger vs exasperation)', () => {
+    const ALL_22_STATES: ExperientialState[] = [
+      'contentment', 'fatigue', 'ambivalence', 'grief', 'pride', 'relief',
+      'anticipation', 'intimacy', 'loneliness', 'focus', 'overwhelm', 'awe',
+      'tension', 'stillness', 'boredom', 'anger', 'exasperation', 'shame',
+      'guilt', 'tenderness', 'disappointment', 'envy',
+    ];
+    for (const st of ALL_22_STATES) {
+      expect(STATE_VAD[st]).toBeDefined();
+      expect(STATE_VAD[st].valence).toBeGreaterThanOrEqual(-1);
+      expect(STATE_VAD[st].valence).toBeLessThanOrEqual(1);
+    }
+
+    const stateProbes: Array<[ExperientialState, string]> = [
+      ['anger', 'I am livid and seething after they yelled at me and slammed the door in my face.'],
+      ['exasperation', 'Another pointless round of circular meetings where everything kept breaking and I am completely exasperated.'],
+      ['shame', 'My face burned with humiliation after I froze in front of everyone, so ashamed I wanted to disappear.'],
+      ['guilt', 'I feel awful and guilty for missing her birthday; it was all my fault and I owe her a real apology.'],
+      ['pride', 'I finally published my first book today and I am genuinely proud of myself for seeing it through.'],
+      ['loneliness', 'Nobody called or texted all weekend and the empty apartment made me feel completely lonely and isolated.'],
+      ['boredom', 'Staring at the clock through another monotonous afternoon with nothing interesting to do, completely bored and listless.'],
+      ['relief', 'The test results came back clear and I let out a huge sigh of relief, shoulders finally dropping.'],
+      ['tenderness', 'I tucked my daughter in, softly kissed her forehead, and held her little hand with quiet tenderness.'],
+      ['disappointment', 'I did not get the job I interviewed for and felt deeply disappointed and deflated when the email arrived.'],
+      ['envy', 'Watching my coworker get the promotion I wanted stung with envy and I hated comparing myself to them.'],
+    ];
+
+    for (const [expectedState, text] of stateProbes) {
+      const res = analyzeJournal(text);
+      assertValidAnalysis(res, text);
+      expect(res.primaryState).toBe(expectedState);
+    }
+
+    // Anger vs exasperation must map to distinct states
+    const angerRes = analyzeJournal(stateProbes[0][1]);
+    const exaspRes = analyzeJournal(stateProbes[1][1]);
+    expect(angerRes.primaryState).toBe('anger');
+    expect(exaspRes.primaryState).toBe('exasperation');
+    expect(angerRes.primaryState).not.toBe(exaspRes.primaryState);
+  });
+
+  it('calibrates lower confidence and uses OARS hedged reflections on brief or ambiguous entries', () => {
+    const HEDGED_PREFIX = /^(?:this reads like|it sounds like|there seems to be|if i am reading)/i;
+    const thinInputs = ['Fine I guess.', 'Long day.', 'Kind of tired.', 'Maybe a little off today.'];
+    for (const input of thinInputs) {
+      const res = analyzeJournal(input);
+      assertValidAnalysis(res, input);
+      expect(res.confidence!).toBeLessThan(0.65);
+      expect(res.reflection).toMatch(HEDGED_PREFIX);
+    }
+
+    // Neutral setting nouns (office, desk, library, meeting, email, commute) must not inflate positivity
+    const neutralSetting = 'Sat at my desk in the office checking email after the morning commute.';
+    const neutralRes = analyzeJournal(neutralSetting);
+    assertValidAnalysis(neutralRes, neutralSetting);
+    expect(neutralRes.emotions.some((e) => e.id === 'joy' || e.id === 'gratitude' || e.id === 'excitement')).toBe(false);
+    expect(neutralRes.confidence!).toBeLessThan(0.65);
+  });
+
+  it('regression (#77): classifies unfulfilled-hope letdowns as disappointment rather than optimistic anticipation', () => {
+    const apartmentLetdown =
+      'We did not get the apartment we hoped for. It was a quiet letdown after picturing our furniture in those rooms.';
+    const aptRes = analyzeJournal(apartmentLetdown);
+    assertValidAnalysis(aptRes, apartmentLetdown);
+    expect(aptRes.primary).toBe('melancholy');
+    expect(aptRes.primaryState).toBe('disappointment');
+    expect(aptRes.suggestedComposition).toBe('descent');
+    expect(aptRes.emotions.some((e) => e.id === 'hope')).toBe(false);
+    expect(aptRes.valence).toBeLessThan(-0.35);
+    expect(aptRes.moments.length).toBeGreaterThanOrEqual(2);
+    expect(aptRes.moments.every((m) => m.state === 'disappointment')).toBe(true);
+    expect(aptRes.reflectiveQuestion?.toLowerCase()).toContain('apartment');
+
+    const fellThrough = 'The offer fell through even though we were really hoping it would happen.';
+    const fellRes = analyzeJournal(fellThrough);
+    assertValidAnalysis(fellRes, fellThrough);
+    expect(fellRes.primary).toBe('melancholy');
+    expect(fellRes.primaryState).toBe('disappointment');
+    expect(fellRes.emotions.some((e) => e.id === 'hope')).toBe(false);
+    expect(fellRes.valence).toBeLessThan(-0.3);
+  });
+
+  it('regression (#77): gives multi-moment boredom entries flat monotonous copy without melancholy ache prose', () => {
+    const ceilingBoredom =
+      'Nothing happened all afternoon. Stared at the ceiling waiting for the clock to move, completely bored and disengaged.';
+    const res = analyzeJournal(ceilingBoredom);
+    assertValidAnalysis(res, ceilingBoredom);
+    expect(res.primaryState).toBe('boredom');
+    expect(res.suggestedComposition).toBe('horizon');
+    expect(res.moments.length).toBeGreaterThanOrEqual(2);
+    for (const m of res.moments) {
+      expect(m.state).toBe('boredom');
+      expect(m.explanation.toLowerCase()).not.toContain('ache');
+      expect(m.headline.toLowerCase()).not.toContain('initial weight');
+      expect(m.headline.toLowerCase()).not.toContain('heaviness lingering');
+    }
   });
 });
 

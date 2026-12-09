@@ -6,6 +6,7 @@ import type {
   EmotionScore,
   ExperienceDimensions,
   ExperienceMoment,
+  ExperientialState,
   LifeMotifId,
 } from '../emotion/types';
 import {
@@ -954,5 +955,289 @@ describe('Cold-press cotton paper heightfield, granulation & capillary backrun p
       edgeAlignment: -0.8,
     });
     expect(foundEdge.capillaryBoost).toBeGreaterThan(lostEdge.capillaryBoost * 3.5);
+  });
+});
+
+describe('Cowen & Keltner (v5) state-specific mineral pigments & brush choreography', () => {
+  it('visibly differentiates hot anger from dry grinding exasperation on the same frustration emotion', () => {
+    const angerPlan = directComposition(
+      makeAnalysis({
+        primary: 'frustration',
+        primaryState: 'anger',
+        emotions: [makeScore('frustration', 1)],
+        suggestedComposition: 'collision',
+        moments: [
+          makeMoment({ id: 'a1', role: 'dominant', emotion: 'frustration', state: 'anger', position: 0.25, weight: 0.55 }),
+          makeMoment({ id: 'a2', role: 'supporting', emotion: 'frustration', state: 'anger', position: 0.75, weight: 0.45 }),
+        ],
+        seed: 5150,
+      })
+    );
+    const exasperationPlan = directComposition(
+      makeAnalysis({
+        primary: 'frustration',
+        primaryState: 'exasperation',
+        emotions: [makeScore('frustration', 1)],
+        suggestedComposition: 'collision',
+        moments: [
+          makeMoment({ id: 'e1', role: 'dominant', emotion: 'frustration', state: 'exasperation', position: 0.25, weight: 0.55 }),
+          makeMoment({ id: 'e2', role: 'supporting', emotion: 'frustration', state: 'exasperation', position: 0.75, weight: 0.45 }),
+        ],
+        seed: 5150,
+      })
+    );
+
+    // Distinct historical pigment sets: Oxblood/Ruby/Slate vs Burnt Sienna/Sepia Umber/Slate
+    expect(angerPlan.regions[0].pigmentId).toBe('oxblood_crimson');
+    expect(angerPlan.regions[1].pigmentId).toBe('ruby_alizarin');
+    expect(exasperationPlan.regions[0].pigmentId).toBe('burnt_sienna');
+    expect(exasperationPlan.regions[1].pigmentId).toBe('sepia_umber');
+
+    // Exasperation must never use hot crimson pigments
+    const exPigments = new Set([
+      ...exasperationPlan.regions.map((r) => r.pigmentId),
+      ...exasperationPlan.flatWashes.map((w) => w.pigmentId),
+      ...exasperationPlan.blooms.map((b) => b.pigmentId),
+    ]);
+    expect(exPigments.has('oxblood_crimson')).toBe(false);
+    expect(exPigments.has('ruby_alizarin')).toBe(false);
+
+    // Exasperation is drier / more scumbled with grinding dry-brush drags and sparse flecks, not rage spray
+    const avgScumble = (p: ReturnType<typeof directComposition>) =>
+      p.flatWashes.reduce((acc, w) => acc + w.scumble, 0) / Math.max(1, p.flatWashes.length);
+    expect(avgScumble(exasperationPlan)).toBeGreaterThan(avgScumble(angerPlan) + 0.15);
+    expect(exasperationPlan.dryBrushes.length).toBeGreaterThan(angerPlan.dryBrushes.length);
+    expect(angerPlan.splatters.length).toBeGreaterThan(exasperationPlan.splatters.length * 4);
+
+    // Multi-moment passage exasperation (e.g. deadpan sarcastic meeting day) assigns 3 distinct mineral pigments
+    const sarcasmPassage = directComposition(
+      makeAnalysis({
+        primary: 'frustration',
+        primaryState: 'exasperation',
+        sarcasmDetected: true,
+        emotions: [makeScore('frustration', 1)],
+        relationship: 'chronological-shift',
+        suggestedComposition: 'passage',
+        moments: [
+          makeMoment({ id: 's1', role: 'dominant', emotion: 'frustration', state: 'exasperation', position: 0.15, weight: 0.4 }),
+          makeMoment({ id: 's2', role: 'supporting', emotion: 'frustration', state: 'exasperation', position: 0.5, weight: 0.35 }),
+          makeMoment({ id: 's3', role: 'accent', emotion: 'frustration', state: 'exasperation', position: 0.85, weight: 0.25 }),
+        ],
+        seed: 8080,
+      })
+    );
+    expect(sarcasmPassage.regions.map((r) => r.pigmentId)).toEqual([
+      'burnt_sienna',
+      'sepia_umber',
+      'paynes_slate',
+    ]);
+    expect(sarcasmPassage.dryBrushes.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('renders boredom as a flat pale sand/slate veil distinct from serene emerald/cerulean calm', () => {
+    const boredomPlan = directComposition(
+      makeAnalysis({
+        primary: 'calm',
+        primaryState: 'boredom',
+        emotions: [makeScore('calm', 1)],
+        suggestedComposition: 'horizon',
+        moments: [makeMoment({ id: 'b1', emotion: 'calm', state: 'boredom', weight: 1 })],
+        seed: 2222,
+      })
+    );
+    const calmPlan = directComposition(
+      makeAnalysis({
+        primary: 'calm',
+        primaryState: 'stillness',
+        emotions: [makeScore('calm', 1)],
+        suggestedComposition: 'horizon',
+        moments: [makeMoment({ id: 'c1', emotion: 'calm', state: 'stillness', weight: 1 })],
+        seed: 2222,
+      })
+    );
+
+    expect(boredomPlan.regions[0].pigmentId).toBe('warm_sand_sienna');
+    expect(calmPlan.regions[0].pigmentId).toBe('viridian_sage');
+
+    const boredomPigments = new Set(boredomPlan.flatWashes.map((w) => w.pigmentId));
+    expect(boredomPigments.has('warm_sand_sienna')).toBe(true);
+    expect(boredomPigments.has('paynes_slate')).toBe(true);
+    expect(boredomPigments.has('viridian_sage')).toBe(false);
+    expect(boredomPigments.has('cerulean_blue')).toBe(false);
+
+    const avgOpacity = (p: ReturnType<typeof directComposition>) =>
+      p.flatWashes.reduce((acc, w) => acc + w.opacity, 0) / Math.max(1, p.flatWashes.length);
+    expect(avgOpacity(boredomPlan)).toBeLessThan(avgOpacity(calmPlan) * 0.72);
+    expect(boredomPlan.splatters.length).toBe(0);
+    expect(boredomPlan.tendrils.length).toBe(0);
+    expect(boredomPlan.drips.length).toBe(0);
+  });
+
+  it('differentiates shame, guilt, disappointment, tenderness, envy, pride, and relief cleanly', () => {
+    const shamePlan = directComposition(
+      makeAnalysis({
+        primary: 'melancholy',
+        primaryState: 'shame',
+        suggestedComposition: 'solitude',
+        moments: [makeMoment({ id: 'sh', emotion: 'melancholy', state: 'shame', weight: 1 })],
+        seed: 6101,
+      })
+    );
+    const guiltPlan = directComposition(
+      makeAnalysis({
+        primary: 'melancholy',
+        primaryState: 'guilt',
+        suggestedComposition: 'solitude',
+        moments: [makeMoment({ id: 'gu', emotion: 'melancholy', state: 'guilt', weight: 1 })],
+        seed: 6101,
+      })
+    );
+    const solitudeNostalgia = directComposition(
+      makeAnalysis({
+        primary: 'nostalgia',
+        primaryState: 'ambivalence',
+        suggestedComposition: 'solitude',
+        moments: [makeMoment({ id: 'no', emotion: 'nostalgia', state: 'ambivalence', weight: 1 })],
+        seed: 6101,
+      })
+    );
+
+    // Shame & guilt contract inward tightly in dark sepia/indigo with quiet gravity drips
+    expect(shamePlan.regions[0].pigmentId).toBe('sepia_umber');
+    expect(guiltPlan.regions[0].pigmentId).toBe('natural_indigo');
+    expect(shamePlan.regions[0].bounds.rx).toBeLessThan(solitudeNostalgia.regions[0].bounds.rx);
+    expect(guiltPlan.regions[0].bounds.rx).toBeLessThan(solitudeNostalgia.regions[0].bounds.rx);
+    expect(shamePlan.drips.length).toBeGreaterThanOrEqual(1);
+    expect(guiltPlan.drips.length).toBeGreaterThanOrEqual(1);
+
+    // Disappointment: deflated downward-tapering slump in muted Prussian Steel / Sepia Umber
+    const disappointmentPlan = directComposition(
+      makeAnalysis({
+        primary: 'melancholy',
+        primaryState: 'disappointment',
+        suggestedComposition: 'descent',
+        moments: [makeMoment({ id: 'di', emotion: 'melancholy', state: 'disappointment', weight: 1 })],
+        seed: 6102,
+      })
+    );
+    expect(disappointmentPlan.regions[0].pigmentId).toBe('prussian_steel');
+    expect(
+      disappointmentPlan.flatWashes.some(
+        (w) => w.pigmentId === 'prussian_steel' && w.p2.y > w.p0.y && w.widthEnd < w.widthStart
+      )
+    ).toBe(true);
+
+    // Tenderness: ultra-translucent staining Rose Madder + pale Yellow Ochre with whisper-soft edges
+    const tendernessPlan = directComposition(
+      makeAnalysis({
+        primary: 'gratitude',
+        primaryState: 'tenderness',
+        suggestedComposition: 'embrace',
+        moments: [makeMoment({ id: 'te', emotion: 'gratitude', state: 'tenderness', weight: 1 })],
+        seed: 6103,
+      })
+    );
+    expect(tendernessPlan.regions[0].pigmentId).toBe('rose_madder');
+    expect(tendernessPlan.blooms.some((b) => b.pigmentId === 'yellow_ochre')).toBe(true);
+    expect(tendernessPlan.dryBrushes.length).toBe(0);
+    expect(tendernessPlan.splatters.length).toBe(0);
+    const avgTendernessCapillary =
+      tendernessPlan.blooms.reduce((acc, b) => acc + b.capillary, 0) /
+      Math.max(1, tendernessPlan.blooms.length);
+    expect(avgTendernessCapillary).toBeLessThan(0.32);
+
+    // Envy: taut asymmetric Viridian Sage + Payne's Slate sharp-edged wash
+    const envyPlan = directComposition(
+      makeAnalysis({
+        primary: 'frustration',
+        primaryState: 'envy',
+        suggestedComposition: 'fracture',
+        moments: [makeMoment({ id: 'en', emotion: 'frustration', state: 'envy', weight: 1 })],
+        seed: 6104,
+      })
+    );
+    expect(envyPlan.regions[0].pigmentId).toBe('viridian_sage');
+    expect(
+      envyPlan.flatWashes.some(
+        (w) => w.pigmentId === 'viridian_sage' && w.capillary > 0.85 && w.wetness < 0.5
+      )
+    ).toBe(true);
+    expect(envyPlan.blooms.some((b) => b.pigmentId === 'paynes_slate')).toBe(true);
+
+    // Pride vs Relief: grounded Yellow Ochre/Quinacridone Gold lift vs wide Cerulean/Viridian exhale out of dark mist
+    const pridePlan = directComposition(
+      makeAnalysis({
+        primary: 'joy',
+        primaryState: 'pride',
+        suggestedComposition: 'ascent',
+        moments: [makeMoment({ id: 'pr', emotion: 'joy', state: 'pride', weight: 1 })],
+        seed: 6105,
+      })
+    );
+    const reliefPlan = directComposition(
+      makeAnalysis({
+        primary: 'hope',
+        primaryState: 'relief',
+        suggestedComposition: 'horizon',
+        moments: [makeMoment({ id: 're', emotion: 'hope', state: 'relief', weight: 1 })],
+        seed: 6105,
+      })
+    );
+    expect(pridePlan.regions[0].pigmentId).toBe('yellow_ochre');
+    expect(
+      pridePlan.flatWashes.some(
+        (w) => w.pigmentId === 'quinacridone_gold' && w.p2.y < w.p0.y && w.widthEnd > w.widthStart
+      )
+    ).toBe(true);
+    expect(reliefPlan.regions[0].pigmentId).toBe('cerulean_blue');
+    expect(reliefPlan.blooms.some((b) => b.pigmentId === 'prussian_steel')).toBe(true);
+    expect(
+      reliefPlan.flatWashes.some(
+        (w) => w.pigmentId === 'cerulean_blue' && w.widthEnd > w.widthStart
+      )
+    ).toBe(true);
+  });
+
+  it('produces grounded, em-dash-free visual rationales for all 22 Cowen & Keltner states', () => {
+    const allStates: readonly ExperientialState[] = [
+      'anger',
+      'shame',
+      'guilt',
+      'pride',
+      'loneliness',
+      'boredom',
+      'relief',
+      'tenderness',
+      'disappointment',
+      'envy',
+      'exasperation',
+      'contentment',
+      'fatigue',
+      'ambivalence',
+      'grief',
+      'anticipation',
+      'intimacy',
+      'focus',
+      'overwhelm',
+      'awe',
+      'tension',
+      'stillness',
+    ];
+
+    for (const state of allStates) {
+      const plan = directComposition(
+        makeAnalysis({
+          primary: 'calm',
+          primaryState: state,
+          suggestedComposition: undefined,
+          moments: [makeMoment({ id: `m-${state}`, emotion: 'calm', state, weight: 1 })],
+          seed: 7070,
+        })
+      );
+      expect(plan.regions).toHaveLength(1);
+      expect(plan.regions[0].visualRationale.length).toBeGreaterThan(24);
+      expect(plan.regions[0].visualRationale).not.toContain('—');
+      expect(plan.regions[0].visualRationale).not.toContain(' – ');
+    }
   });
 });

@@ -3,6 +3,7 @@ import type {
   CompositionId,
   EmotionAnalysis,
   EmotionId,
+  ExperientialState,
 } from '../emotion/types';
 import { analyzeJournal } from '../emotion/analyzer';
 import { EXAMPLE_DAYS } from '../emotion/examples';
@@ -193,14 +194,46 @@ const MOTIF_SHORT_LABELS: Readonly<Record<string, string>> = {
   'achievement-light': 'Pride',
 };
 
-const STATE_SHORT_LABELS: Readonly<Record<string, string>> = {
+const EXPERIENTIAL_STATE_LABELS: Readonly<Record<ExperientialState, string>> = {
+  anger: 'Anger',
+  shame: 'Shame',
+  guilt: 'Guilt',
+  pride: 'Pride',
+  loneliness: 'Loneliness',
+  boredom: 'Boredom',
+  relief: 'Relief',
+  tenderness: 'Tenderness',
+  disappointment: 'Disappointment',
+  envy: 'Envy',
+  exasperation: 'Exasperation',
+  contentment: 'Contentment',
+  fatigue: 'Fatigue',
+  ambivalence: 'Ambivalence',
+  grief: 'Grief',
+  anticipation: 'Anticipation',
+  intimacy: 'Intimacy',
+  focus: 'Focus',
+  overwhelm: 'Overwhelm',
+  awe: 'Awe',
+  tension: 'Tension',
+  stillness: 'Stillness',
+};
+
+const STATE_SHORT_LABELS: Readonly<Record<ExperientialState, string>> = {
+  anger: 'Anger',
+  shame: 'Shame',
+  guilt: 'Guilt',
+  pride: 'Pride',
+  loneliness: 'Solitude',
+  boredom: 'Drift',
+  relief: 'Relief',
+  tenderness: 'Warmth',
+  disappointment: 'Letdown',
+  envy: 'Envy',
+  exasperation: 'Friction',
   contentment: 'Ease',
   fatigue: 'Rest',
-  loneliness: 'Solitude',
-  pride: 'Pride',
-  relief: 'Relief',
   ambivalence: 'Tension',
-  boredom: 'Drift',
   grief: 'Grief',
   anticipation: 'Spark',
   intimacy: 'Warmth',
@@ -210,6 +243,17 @@ const STATE_SHORT_LABELS: Readonly<Record<string, string>> = {
   tension: 'Tension',
   stillness: 'Stillness',
 };
+
+function formatPrimaryFeelingLabel(analysis: EmotionAnalysis): string {
+  if (analysis.primaryState && EXPERIENTIAL_STATE_LABELS[analysis.primaryState]) {
+    return EXPERIENTIAL_STATE_LABELS[analysis.primaryState];
+  }
+  const firstState = analysis.states?.[0];
+  if (firstState && EXPERIENTIAL_STATE_LABELS[firstState]) {
+    return EXPERIENTIAL_STATE_LABELS[firstState];
+  }
+  return analysis.emotions[0]?.label ?? 'Reflection';
+}
 
 function makeShortGuideLabel(region: PaintedRegion, usedLabels: Set<string>): string {
   const candidates: string[] = [];
@@ -790,13 +834,6 @@ export function mountJournalApp(root: HTMLElement): () => void {
   postcardButton.className = 'quiet-action';
   postcardButton.textContent = 'dated postcard';
   secondaryActions.appendChild(postcardButton);
-
-  const flowWaterButton = document.createElement('button');
-  flowWaterButton.type = 'button';
-  flowWaterButton.id = 'flow-water-button';
-  flowWaterButton.className = 'quiet-action';
-  flowWaterButton.textContent = 'flow water again';
-  secondaryActions.appendChild(flowWaterButton);
 
   const replayButton = document.createElement('button');
   replayButton.type = 'button';
@@ -1623,10 +1660,10 @@ export function mountJournalApp(root: HTMLElement): () => void {
     syncImmersiveLayout();
     setAmbientForAnalysis(analysis);
 
-    const emotionSummary = analysis.emotions.map((item) => item.label.toLowerCase()).join(', ');
+    const feelingSummary = formatPrimaryFeelingLabel(analysis).toLowerCase();
     canvas.setAttribute(
       'aria-label',
-      `Watercolor painting titled ${getDisplayTitle()}, expressing ${emotionSummary}.`,
+      `Watercolor painting titled ${getDisplayTitle()}, expressing ${feelingSummary}.`,
     );
 
     // Ensure exhibit layout is applied before measuring canvas width for crisp DPI rendering
@@ -1836,7 +1873,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
         emotionWrap.appendChild(dot);
 
         const labelText = document.createElement('span');
-        labelText.textContent = primaryScore.label;
+        labelText.textContent = formatPrimaryFeelingLabel(entry.analysis);
         emotionWrap.appendChild(labelText);
 
         metaRow.appendChild(emotionWrap);
@@ -2404,24 +2441,6 @@ export function mountJournalApp(root: HTMLElement): () => void {
     link.click();
     link.remove();
     announce(`Downloaded dated postcard for ${title}.`);
-  });
-
-  // Flow water again (increments textureSeedOffset ONLY; preserves compositionSeed & meaning)
-  flowWaterButton.addEventListener('click', () => {
-    if (!currentAnalysis || !currentText) {
-      return;
-    }
-    const nextTexture = currentTextureSeedOffset + 1;
-    paintingStage.scrollIntoView({
-      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-      block: 'nearest',
-    });
-    paintOnMainCanvas(currentText, currentAnalysis, nextTexture, {
-      animate: true,
-      kept: false,
-      revealPlacardAnimation: false,
-      collapseEditor: true,
-    });
   });
 
   // Watch it paint again (same composition & water flow, live synced captions)

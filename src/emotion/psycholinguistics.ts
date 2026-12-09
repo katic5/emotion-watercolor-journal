@@ -1,4 +1,4 @@
-import type { EmotionId } from './types';
+import type { EmotionId, ExperientialState } from './types';
 import type { EmotionWeights } from './lexicon';
 
 /**
@@ -25,6 +25,36 @@ export const EMOTION_VAD: Record<EmotionId, VadVector> = {
   anxiety: { valence: -0.68, arousal: 0.85, dominance: 0.24 },
   frustration: { valence: -0.72, arousal: 0.78, dominance: 0.68 },
   wonder: { valence: 0.74, arousal: 0.58, dominance: 0.34 },
+};
+
+/**
+ * Cowen & Keltner (2019, PNAS) + NRC-VAD / Warriner et al. (2013) 3D VAD coordinates
+ * for all 22 fine-grained experiential states (separating hot anger from dry exasperation,
+ * flat boredom from serene stillness, inward shame/guilt from outward tension, etc.).
+ */
+export const STATE_VAD: Record<ExperientialState, VadVector> = {
+  anger: { valence: -0.82, arousal: 0.88, dominance: 0.78 },
+  exasperation: { valence: -0.66, arousal: 0.62, dominance: 0.58 },
+  shame: { valence: -0.78, arousal: 0.42, dominance: 0.14 },
+  guilt: { valence: -0.7, arousal: 0.48, dominance: 0.22 },
+  disappointment: { valence: -0.64, arousal: 0.26, dominance: 0.28 },
+  boredom: { valence: -0.22, arousal: 0.16, dominance: 0.42 },
+  envy: { valence: -0.62, arousal: 0.64, dominance: 0.36 },
+  grief: { valence: -0.84, arousal: 0.24, dominance: 0.16 },
+  loneliness: { valence: -0.72, arousal: 0.22, dominance: 0.22 },
+  fatigue: { valence: -0.34, arousal: 0.12, dominance: 0.32 },
+  overwhelm: { valence: -0.72, arousal: 0.86, dominance: 0.18 },
+  tension: { valence: -0.6, arousal: 0.78, dominance: 0.38 },
+  ambivalence: { valence: 0.0, arousal: 0.42, dominance: 0.44 },
+  focus: { valence: 0.28, arousal: 0.46, dominance: 0.72 },
+  stillness: { valence: 0.5, arousal: 0.12, dominance: 0.68 },
+  contentment: { valence: 0.7, arousal: 0.24, dominance: 0.72 },
+  relief: { valence: 0.72, arousal: 0.28, dominance: 0.7 },
+  tenderness: { valence: 0.82, arousal: 0.28, dominance: 0.58 },
+  intimacy: { valence: 0.84, arousal: 0.36, dominance: 0.64 },
+  pride: { valence: 0.84, arousal: 0.62, dominance: 0.86 },
+  anticipation: { valence: 0.74, arousal: 0.78, dominance: 0.7 },
+  awe: { valence: 0.78, arousal: 0.58, dominance: 0.32 },
 };
 
 /**
@@ -927,8 +957,8 @@ export function extractPsycholinguisticProfile(lowerWords: string[]): Psycholing
 }
 
 /**
- * Detect subtle ironic/sarcastic praise phrases paired with friction or obstacle cues
- * (e.g., "Oh great, another broken build at 6pm, just what I needed").
+ * Intra-clause & cross-sentence sarcasm / deadpan irony detection grounded in
+ * Riloff et al. (2013) positive-sentiment / negative-situation incongruity + VADER pragmatics.
  */
 const IRONIC_PRAISE_PHRASES = [
   'oh great',
@@ -939,28 +969,155 @@ const IRONIC_PRAISE_PHRASES = [
   'just what i needed',
   'how lovely',
   'how wonderful',
+  'how fantastic',
   'love it when',
   'nothing better than',
   'thrilled to spend',
+  'absolutely thrilled',
   'so glad another',
+  'another perfect day',
+  'another wonderful day',
+  'another fantastic day',
+  'another great day',
+  'everything went exactly as planned',
+  'went exactly as planned',
+  'could have been an email',
+  'should have been an email',
 ];
 
-const SARCASM_FRICTION_MARKERS = new Set([
-  'another', 'broken', 'broke', 'crashed', 'crash', 'traffic', 'delayed', 'cancelled', 'canceled',
-  'bug', 'bugs', 'build', 'mistake', 'failed', 'failing', 'stuck', 'waiting', 'emails', 'meeting',
-  'meetings', 'soaked', 'flat', 'tire', 'deadlines', 'deadline', '6pm', '11pm', 'midnight', 'monday',
-  'again', 'still', 'hours', 'wasted', 'broke', 'down', 'late', 'outage',
+const HARD_SARCASM_INCONGRUITY_PHRASES = [
+  'could have been an email',
+  'should have been an email',
+  'just what i needed',
+  'nothing better than',
+  'thrilled to spend',
+];
+
+const HYPERBOLIC_POSITIVE_CUES = new Set([
+  'great', 'perfect', 'thrilled', 'delighted', 'wonderful', 'fantastic', 'lovely',
+  'awesome', 'amazing', 'brilliant', 'splendid', 'best', 'love', 'excited', 'glad', 'ecstatic',
 ]);
+
+const DRUDGERY_OR_FRICTION_MARKERS = new Set([
+  'another', 'third', 'fourth', 'fifth', 'broken', 'broke', 'crashed', 'crash', 'traffic',
+  'delayed', 'cancelled', 'canceled', 'bug', 'bugs', 'build', 'mistake', 'failed', 'failing',
+  'stuck', 'waiting', 'email', 'emails', 'meeting', 'meetings', 'soaked', 'flat', 'tire',
+  'deadlines', 'deadline', '6pm', '11pm', 'midnight', 'monday', 'again', 'still', 'hours',
+  'wasted', 'down', 'late', 'outage', 'pointless', 'useless', 'overtime', 'hold', 'paperwork',
+  'spreadsheet', 'chore', 'chores', 'nothing', 'tedious', 'boring', 'monotonous',
+]);
+
+const GENUINE_WARMTH_SHIELD = new Set([
+  'friend', 'friends', 'sister', 'brother', 'mom', 'mother', 'dad', 'father', 'daughter',
+  'son', 'newborn', 'family', 'croissants', 'tickets', 'concert', 'safely', 'residency',
+  'accepted', 'opportunity', 'graduated', 'grateful', 'thankful', 'cherished', 'sunlit',
+  'radiant', 'laughter', 'laughed', 'smiling', 'smile', 'porch', 'pie', 'stars', 'aurora',
+]);
+
+const DEADPAN_OPENER_RE =
+  /^\s*(?:oh\s+|just\s+|how\s+)?(?:great|wonderful|perfect|fantastic|lovely|awesome|brilliant|thrilling|amazing|splendid)\.\s*$/i;
 
 export function hasSarcasticFrictionContext(sentenceLowerWords: string[]): boolean {
   const joined = ` ${sentenceLowerWords.join(' ')} `;
+  if (HARD_SARCASM_INCONGRUITY_PHRASES.some((p) => joined.includes(` ${p} `))) {
+    // Allow "just what I needed" ONLY if paired with genuine warmth and zero friction
+    const hasWarmShield = sentenceLowerWords.some((w) => GENUINE_WARMTH_SHIELD.has(w));
+    const hasFriction = sentenceLowerWords.some((w) => DRUDGERY_OR_FRICTION_MARKERS.has(w));
+    if (joined.includes(' could have been an email ') || joined.includes(' should have been an email ')) {
+      return true;
+    }
+    if (hasFriction || !hasWarmShield) return true;
+  }
+
+  const hasWarmShield = sentenceLowerWords.some((w) => GENUINE_WARMTH_SHIELD.has(w));
   const hasIronicFrame = IRONIC_PRAISE_PHRASES.some((p) => joined.includes(` ${p} `));
-  if (!hasIronicFrame) return false;
+  const hasHyperbolicPos = sentenceLowerWords.some((w) => HYPERBOLIC_POSITIVE_CUES.has(w));
   let frictionHits = 0;
   for (const w of sentenceLowerWords) {
-    if (SARCASM_FRICTION_MARKERS.has(w)) frictionHits += 1;
+    if (DRUDGERY_OR_FRICTION_MARKERS.has(w)) frictionHits += 1;
   }
-  return frictionHits >= 1;
+
+  if (hasIronicFrame && frictionHits >= 1) return true;
+  // Riloff incongruity: hyperbolic praise colliding directly with drudgery/multiple mundane annoyances (e.g., "third meeting", "another pointless email")
+  if (hasHyperbolicPos && frictionHits >= 2 && !hasWarmShield) return true;
+
+  return false;
+}
+
+export interface EntrySarcasmResult {
+  sentenceFlags: boolean[];
+  anySarcasm: boolean;
+}
+
+/**
+ * 2-stage entry-level sarcasm detector:
+ * Stage 1 flags direct intra-sentence incongruity (Riloff et al. 2013) and flat-period deadpan openers.
+ * Stage 2 retroactively propagates an ironic lens onto adjacent deadpan hyperbole ("Great.",
+ * "Another perfect day where everything went exactly as planned.") when paired with a sarcastic
+ * or deadpan-incongruous companion sentence.
+ */
+export function detectEntrySarcasm(
+  sentences: Array<{ text: string; lowerWords: string[] }>
+): EntrySarcasmResult {
+  if (sentences.length === 0) return { sentenceFlags: [], anySarcasm: false };
+
+  const hardFlags = sentences.map((s) => hasSarcasticFrictionContext(s.lowerWords));
+  const deadpanOpeners = sentences.map((s) => DEADPAN_OPENER_RE.test(s.text));
+  const flatHyperbole = sentences.map((s) => {
+    const trimmed = s.text.trim();
+    if (trimmed.endsWith('!')) return false;
+    const joined = ` ${s.lowerWords.join(' ')} `;
+    const hasWarmShield = s.lowerWords.some((w) => GENUINE_WARMTH_SHIELD.has(w));
+    if (hasWarmShield) return false;
+    if (
+      joined.includes(' another perfect day ') ||
+      joined.includes(' another wonderful day ') ||
+      joined.includes(' another great day ') ||
+      joined.includes(' everything went exactly as planned ') ||
+      joined.includes(' went exactly as planned ') ||
+      joined.includes(' absolutely thrilled ') ||
+      joined.includes(' just wonderful ') ||
+      joined.includes(' just fantastic ')
+    ) {
+      return true;
+    }
+    return DEADPAN_OPENER_RE.test(trimmed);
+  });
+
+  const sentenceFlags = [...hardFlags];
+
+  // Deadpan opener ("Great.") followed by "Another ..." or flat hyperbole -> both are deadpan sarcastic
+  for (let i = 0; i < sentences.length; i += 1) {
+    if (deadpanOpeners[i] && i + 1 < sentences.length) {
+      const nextWords = sentences[i + 1].lowerWords;
+      const nextJoined = ` ${nextWords.join(' ')} `;
+      if (
+        nextWords[0] === 'another' ||
+        nextJoined.includes(' of course ') ||
+        flatHyperbole[i + 1] ||
+        hardFlags[i + 1]
+      ) {
+        sentenceFlags[i] = true;
+        sentenceFlags[i + 1] = true;
+      }
+    }
+  }
+
+  // Cross-sentence retroactive flip: if ANY hard sarcasm or deadpan pair fired in a short entry,
+  // propagate irony to adjacent flat deadpan-hyperbole sentences.
+  const hasConfirmedSarcasm = sentenceFlags.some(Boolean);
+  if (hasConfirmedSarcasm && sentences.length <= 6) {
+    for (let i = 0; i < sentences.length; i += 1) {
+      if (flatHyperbole[i] || deadpanOpeners[i]) {
+        sentenceFlags[i] = true;
+      }
+    }
+  }
+
+  return {
+    sentenceFlags,
+    anySarcasm: sentenceFlags.some(Boolean),
+  };
 }
 
 export function isIronicPraisePhrase(phrase: string): boolean {

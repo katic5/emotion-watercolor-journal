@@ -11,13 +11,20 @@ export type EmotionId =
   | 'wonder';
 
 export type ExperientialState =
+  | 'anger'
+  | 'shame'
+  | 'guilt'
+  | 'pride'
+  | 'loneliness'
+  | 'boredom'
+  | 'relief'
+  | 'tenderness'
+  | 'disappointment'
+  | 'envy'
+  | 'exasperation'
   | 'contentment'
   | 'fatigue'
-  | 'loneliness'
-  | 'pride'
-  | 'relief'
   | 'ambivalence'
-  | 'boredom'
   | 'grief'
   | 'anticipation'
   | 'intimacy'
@@ -81,8 +88,11 @@ export interface ExperienceMoment {
   weight: number;           // Normalized 0..1 across returned moments (sum to 1)
   intensity: number;        // Raw strength 0..1
   headline: string;         // Nuanced contextual title, NO em-dashes
-  explanation: string;      // Warm 1-sentence explanation, NO em-dashes
+  explanation: string;      // Grounded OARS 1-sentence reflection, NO em-dashes
   quote: string;            // Verbatim excerpt from user's text
+  confidence?: number;      // 0..1 calibrated reading confidence
+  eventSummary?: string;    // Plain description of what happened in that clause
+  landingTone?: string;     // Plain description of how it landed emotionally
 }
 
 export interface ArtistCorrection {
@@ -96,7 +106,7 @@ export interface EmotionScore {
   weight: number;        // Normalized 0..1 (sum to 1)
   intensity: number;     // Raw strength 0..1
   headline: string;      // Nuanced contextual feeling title, e.g. "Bright anticipation"
-  explanation: string;   // Warm, empathetic 1-sentence reflection on why the journal heard this feeling (NO em-dashes)
+  explanation: string;   // Grounded OARS 1-sentence reflection (NO em-dashes)
   quote?: string;        // Exact short verbatim excerpt/clause extracted directly from the user's input text
 }
 
@@ -115,7 +125,7 @@ export interface EmotionAnalysis {
   complexity: number;       // 0 (pure single feeling) to 1 (rich multi-emotion mix)
   arc: ArcPoint[];          // Sentence/clause progression so painting reflects emotional shift
   title: string;            // Poetic 2-5 word painting title, NO em-dashes or spaced en-dashes
-  reflection: string;       // Warm, empathetic 1-sentence reflection on what the journal heard, NO em-dashes
+  reflection: string;       // Grounded OARS 1-sentence reflection on what the journal heard, NO em-dashes
   seed: number;             // Deterministic positive integer hash derived from normalized input text
   wordCount: number;
   dimensions: ExperienceDimensions;
@@ -125,6 +135,9 @@ export interface EmotionAnalysis {
   suggestedComposition: CompositionId;
   moments: ExperienceMoment[]; // 1 to 3 hierarchical moments (dominant, supporting?, accent?)
   reflectiveQuestion?: string; // One understated, non-preachy question grounded in the entry, NO em-dashes
+  confidence?: number;         // 0..1 calibrated overall reading confidence
+  primaryState?: ExperientialState; // Widened Cowen & Keltner primary state label
+  sarcasmDetected?: boolean;   // True when deadpan irony or sarcastic praise incongruity was detected
 }
 
 export interface ExampleDay {

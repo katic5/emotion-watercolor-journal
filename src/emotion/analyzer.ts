@@ -26,8 +26,8 @@ import {
   LITERARY_LEMMA_LEXICON,
   applyPlutchikDyads,
   computeVadResonance,
+  detectEntrySarcasm,
   extractPsycholinguisticProfile,
-  hasSarcasticFrictionContext,
   lemmatizeCandidates,
   weightsToVad,
   type VadVector,
@@ -91,19 +91,27 @@ const SARCASTIC_PRAISE_ENTRIES: readonly IndexedPhrase[] = [
   'just what i needed',
   'how lovely',
   'how wonderful',
+  'how fantastic',
   'love it when',
   'nothing better than',
   'thrilled to spend',
+  'absolutely thrilled',
   'so glad another',
+  'another perfect day',
+  'another wonderful day',
+  'another fantastic day',
+  'another great day',
+  'everything went exactly as planned',
+  'went exactly as planned',
 ].map((phrase) => ({
   entry: {
     phrase,
     weights: { frustration: 1.55 },
-    arousalDelta: 0.1,
+    arousalDelta: 0.06,
     selfContainedNegation: true,
   },
   words: phrase.split(' '),
-  vad: { valence: -0.76, arousal: 0.78, dominance: 0.72 },
+  vad: { valence: -0.68, arousal: 0.64, dominance: 0.58 },
   sarcasticOnly: true,
 }));
 
@@ -638,16 +646,41 @@ function inspectPrecedingModifiers(
 }
 
 const SARCASTIC_POSITIVE_WORDS = new Set([
-  'great', 'wonderful', 'fantastic', 'awesome', 'lovely', 'thrilled', 'glad', 'delighted', 'amazing',
+  'great', 'perfect', 'wonderful', 'fantastic', 'awesome', 'lovely', 'thrilled', 'glad',
+  'delighted', 'amazing', 'excited', 'brilliant', 'splendid', 'best',
 ]);
+
+const UNFULFILLED_LOSS_PATTERNS = [
+  ' did not get ',
+  " didn't get ",
+  ' never got ',
+  ' failed to get ',
+  ' could not get ',
+  " couldn't get ",
+  ' fell through ',
+  ' turned down ',
+  ' rejected ',
+  ' letdown ',
+  ' missed out ',
+  ' did not work out ',
+  " didn't work out ",
+  ' lost out ',
+  ' not what ',
+];
 
 function analyzeClause(
   segment: ClauseSegment,
   clauseIndex: number,
-  sentenceIsSarcastic: boolean
+  sentenceIsSarcastic: boolean,
+  sentenceHasUnfulfilledLoss = false
 ): ClauseAnalysis {
   const scores = createZeroScores();
   const suppressed = new Set<EmotionId>();
+  if (sentenceIsSarcastic) {
+    // Strictly prevent deadpan/sarcastic hyperbole from leaking into joy or excitement
+    suppressed.add('joy');
+    suppressed.add('excitement');
+  }
   const evidence: EvidenceSpan[] = [];
   let arousalDelta = 0;
   let vadSumV = 0;
@@ -762,19 +795,53 @@ function analyzeClause(
   );
   const laughHurtWords = new Set(['hurt', 'hurts', 'hurting', 'ache', 'ached', 'aching', 'sore', 'cried', 'crying', 'tears']);
   const clauseHasRupture = tokens.some((t) =>
-    ['betrayal', 'betrayed', 'betray', 'split', 'shattered', 'severed', 'fractured', 'broke', 'broken', 'ruined', 'destroyed', 'abandoned', 'deceived'].includes(t.lower)
+    [
+      'betrayal', 'betrayed', 'betray', 'split', 'shattered', 'severed', 'fractured',
+      'broke', 'broken', 'ruined', 'destroyed', 'abandoned', 'deceived',
+      'argued', 'argument', 'fought', 'fight', 'yelled', 'screamed', 'slammed',
+    ].includes(t.lower)
   );
-  const warmSocialWords = new Set(['friendship', 'friends', 'trust', 'love', 'loved', 'together', 'bond', 'company']);
+  const warmSocialWords = new Set(['friendship', 'friends', 'family', 'trust', 'love', 'loved', 'together', 'bond', 'company']);
   const heavySettlingNouns = new Set([
     'grief', 'sorrow', 'sadness', 'heaviness', 'heavy', 'gloom', 'dread', 'despair',
     'loneliness', 'emptiness', 'melancholy', 'fog', 'darkness', 'shadow', 'ache', 'silence',
   ]);
   const clauseHasHeavySettler = tokens.some((t) => heavySettlingNouns.has(t.lower));
+  const clausePaddedText = ` ${tokens.map((t) => t.lower).join(' ')} `;
+  const clauseHasUnfulfilledLoss =
+    UNFULFILLED_LOSS_PATTERNS.some((pat) => clausePaddedText.includes(pat)) ||
+    (sentenceHasUnfulfilledLoss &&
+      (clausePaddedText.includes(' were ') ||
+        clausePaddedText.includes(' was ') ||
+        clausePaddedText.includes(' had ') ||
+        clausePaddedText.includes(' hoped ') ||
+        clausePaddedText.includes(' expected ') ||
+        clausePaddedText.includes(' wished ')));
+  const unfulfilledHopeWords = new Set([
+    'hope', 'hoped', 'hoping', 'expected', 'expecting', 'dreamed', 'pictured', 'picturing', 'wished',
+  ]);
 
   for (let i = 0; i < tokens.length; i += 1) {
     if (consumed.has(i)) continue;
     const tok = tokens[i];
     const w = tok.lower;
+
+    // Suppress positive hope/anticipation when the clause describes an unfulfilled hope or loss ("did not get ... hoped for")
+    if (clauseHasUnfulfilledLoss && unfulfilledHopeWords.has(w)) {
+      suppressed.add('hope');
+      accumulateVad(EMOTION_VAD.melancholy, 0.45, false);
+      applyCueWeights(
+        { melancholy: 0.45 },
+        { negated: false, strongNegation: false, multiplier: 1.0 },
+        scores,
+        suppressed,
+        evidence,
+        clauseIndex,
+        tok.start,
+        tok.end
+      );
+      continue;
+    }
 
     // Suppress warm social gratitude/joy when the clause describes betrayal or relational rupture
     if (clauseHasRupture && warmSocialWords.has(w)) {
@@ -797,10 +864,10 @@ function analyzeClause(
       continue;
     }
 
-    // Flip sarcastic praise words in friction-laden sarcastic sentences ("thrilled to sit in traffic")
+    // Flip sarcastic praise words in deadpan/friction-laden sarcastic sentences ("Great.", "Absolutely thrilled...")
     if (sentenceIsSarcastic && SARCASTIC_POSITIVE_WORDS.has(w)) {
-      const sarcasticWeights: EmotionWeights = { frustration: 1.2 };
-      accumulateVad(EMOTION_VAD.frustration, 1.2, false);
+      const sarcasticWeights: EmotionWeights = { frustration: 1.25 };
+      accumulateVad({ valence: -0.68, arousal: 0.64, dominance: 0.58 }, 1.25, false);
       applyCueWeights(
         sarcasticWeights,
         { negated: false, strongNegation: false, multiplier: 1.0 },
@@ -1594,6 +1661,8 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
       hasPriorAnxietyRelief: false,
       seed,
       isNeutral: true,
+      sarcasmDetected: false,
+      rawConfidence: 0.25,
       correction,
     });
     return {
@@ -1613,19 +1682,37 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
       relationship: emptyExp.relationship,
       suggestedComposition: emptyExp.suggestedComposition,
       moments: emptyExp.moments,
+      confidence: emptyExp.confidence,
+      primaryState: emptyExp.primaryState,
+      sarcasmDetected: false,
     };
   }
 
   const normText = normalizeQuotesKeepOffsets(safeText);
   const { sentences, clauses } = segmentText(safeText, normText);
 
-  // Pre-evaluate sentence-level pragmatic sarcasm context (VADER / ironic praise + friction)
-  const sentenceSarcasmFlags = sentences.map((s) =>
-    hasSarcasticFrictionContext(tokenizeSlice(safeText, normText, s.start, s.end).map((t) => t.lower))
+  // 2-stage intra-clause + cross-sentence sarcasm / deadpan irony detection (Riloff et al. 2013)
+  const { sentenceFlags: sentenceSarcasmFlags, anySarcasm: sarcasmDetected } = detectEntrySarcasm(
+    sentences.map((s) => ({
+      text: s.text,
+      lowerWords: tokenizeSlice(safeText, normText, s.start, s.end).map((t) => t.lower),
+    }))
   );
 
+  const sentenceUnfulfilledLossFlags = sentences.map((s) => {
+    const padded = ` ${tokenizeSlice(safeText, normText, s.start, s.end)
+      .map((t) => t.lower)
+      .join(' ')} `;
+    return UNFULFILLED_LOSS_PATTERNS.some((pat) => padded.includes(pat));
+  });
+
   const clauseAnalyses = clauses.map((seg, idx) =>
-    analyzeClause(seg, idx, sentenceSarcasmFlags[seg.sentenceIndex] ?? false)
+    analyzeClause(
+      seg,
+      idx,
+      sentenceSarcasmFlags[seg.sentenceIndex] ?? false,
+      sentenceUnfulfilledLossFlags[seg.sentenceIndex] ?? false
+    )
   );
   const allTokens = clauses.flatMap((c) => c.tokens);
   const overallThemes = detectThemes(allTokens);
@@ -1751,6 +1838,27 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
     };
   });
 
+  // Calibrated overall reading confidence (0..1) based on evidence density, entry length, and signal clarity
+  const directCueCount = clauseAnalyses.reduce(
+    (sum, ca) => sum + ca.evidence.filter((ev) => !ev.fromNegation && ev.score >= 0.4).length,
+    0
+  );
+  const rawConfidence = isNeutral
+    ? 0.34
+    : roundTo(
+        clamp(
+          0.32 +
+            Math.min(0.28, topScore * 0.11) +
+            Math.min(0.18, directCueCount * 0.055) +
+            Math.min(0.14, (wordCount / 22) * 0.14) -
+            (wordCount < 7 ? 0.18 : wordCount < 11 ? 0.08 : 0) +
+            (sarcasmDetected ? 0.06 : 0),
+          0.26,
+          0.95
+        ),
+        4
+      );
+
   if (isNeutral) {
     const neutralEmotions: EmotionScore[] = [
       {
@@ -1758,8 +1866,8 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
         label: EMOTION_LABELS.calm,
         weight: 1,
         intensity: 0.24,
-        headline: 'Unhurried stillness',
-        explanation: 'Your entry reads calm and matter of fact, leaving quiet breathing room on the page.',
+        headline: 'Quiet, understated day',
+        explanation: 'This reads like a calm, matter-of-fact note, leaving quiet breathing room on the page.',
       },
     ];
     const neutralArousal = roundTo(clamp(0.2 + styleCues.arousalShift, 0.08, 0.5), 4);
@@ -1778,6 +1886,8 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
       hasPriorAnxietyRelief: false,
       seed,
       isNeutral: true,
+      sarcasmDetected: false,
+      rawConfidence,
       correction,
     });
     return {
@@ -1797,6 +1907,9 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
       relationship: neutralExp.relationship,
       suggestedComposition: neutralExp.suggestedComposition,
       moments: neutralExp.moments,
+      confidence: neutralExp.confidence,
+      primaryState: neutralExp.primaryState,
+      sarcasmDetected: false,
       ...(neutralExp.reflectiveQuestion ? { reflectiveQuestion: neutralExp.reflectiveQuestion } : {}),
     };
   }
@@ -1902,6 +2015,8 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
     hasPriorAnxietyRelief,
     seed,
     isNeutral: false,
+    sarcasmDetected,
+    rawConfidence,
     correction,
   });
 
@@ -1927,6 +2042,9 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
     relationship: exp.relationship,
     suggestedComposition: exp.suggestedComposition,
     moments: exp.moments,
+    confidence: exp.confidence,
+    primaryState: exp.primaryState,
+    sarcasmDetected,
     ...(exp.reflectiveQuestion ? { reflectiveQuestion: exp.reflectiveQuestion } : {}),
   };
 }

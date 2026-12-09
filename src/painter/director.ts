@@ -616,6 +616,17 @@ function resolveCompositionId(
   if (suggested && VALID_COMPOSITIONS.has(suggested)) {
     return suggested;
   }
+  const leadState = analysis.primaryState ?? moments[0]?.state;
+  if (leadState === 'anger') return dimensions.conflict > 0.72 ? 'fracture' : 'collision';
+  if (leadState === 'exasperation') return moments.length >= 2 ? 'passage' : 'collision';
+  if (leadState === 'boredom') return 'stillness';
+  if (leadState === 'shame' || leadState === 'guilt') return 'solitude';
+  if (leadState === 'disappointment') return 'descent';
+  if (leadState === 'tenderness') return 'embrace';
+  if (leadState === 'envy') return 'fracture';
+  if (leadState === 'pride') return 'ascent';
+  if (leadState === 'relief') return 'horizon';
+
   if (relationship === 'chronological-shift') return 'passage';
   const primary = analysis.primary;
   if (primary === 'calm') {
@@ -632,20 +643,171 @@ function resolveCompositionId(
   return 'ascent';
 }
 
+interface StateCraftProfile {
+  readonly dominant: PigmentId;
+  readonly supporting: PigmentId;
+  readonly deep: PigmentId;
+  readonly accent: PigmentId;
+  readonly wetnessDelta: number;
+  readonly capillaryOverride?: number;
+  readonly scumbleBoost: number;
+  readonly bristleBoost: number;
+  readonly opacityScale: number;
+  readonly spreadScale: number;
+}
+
+/**
+ * Cowen & Keltner (2019) state-to-pigment & optical behavior profiles grounded in
+ * Bruce MacEvoy's Handprint mineral watercolor pigment physics.
+ */
+const STATE_CRAFT_PROFILES: Partial<Record<ExperientialState, StateCraftProfile>> = {
+  anger: {
+    dominant: 'oxblood_crimson',
+    supporting: 'ruby_alizarin',
+    deep: 'paynes_slate',
+    accent: 'paynes_slate',
+    wetnessDelta: -0.18,
+    capillaryOverride: 0.94,
+    scumbleBoost: 0.14,
+    bristleBoost: 0.16,
+    opacityScale: 1.14,
+    spreadScale: 1.06,
+  },
+  exasperation: {
+    dominant: 'burnt_sienna',
+    supporting: 'sepia_umber',
+    deep: 'paynes_slate',
+    accent: 'paynes_slate',
+    wetnessDelta: -0.16,
+    capillaryOverride: 0.78,
+    scumbleBoost: 0.44,
+    bristleBoost: 0.34,
+    opacityScale: 0.96,
+    spreadScale: 0.96,
+  },
+  boredom: {
+    dominant: 'warm_sand_sienna',
+    supporting: 'paynes_slate',
+    deep: 'paynes_slate',
+    accent: 'warm_sand_sienna',
+    wetnessDelta: 0.08,
+    capillaryOverride: 0.14,
+    scumbleBoost: 0.14,
+    bristleBoost: 0.12,
+    opacityScale: 0.56,
+    spreadScale: 1.0,
+  },
+  shame: {
+    dominant: 'sepia_umber',
+    supporting: 'natural_indigo',
+    deep: 'sepia_umber',
+    accent: 'paynes_slate',
+    wetnessDelta: -0.06,
+    capillaryOverride: 0.74,
+    scumbleBoost: 0.06,
+    bristleBoost: 0.04,
+    opacityScale: 1.08,
+    spreadScale: 0.68,
+  },
+  guilt: {
+    dominant: 'natural_indigo',
+    supporting: 'sepia_umber',
+    deep: 'sepia_umber',
+    accent: 'paynes_slate',
+    wetnessDelta: -0.05,
+    capillaryOverride: 0.72,
+    scumbleBoost: 0.06,
+    bristleBoost: 0.04,
+    opacityScale: 1.06,
+    spreadScale: 0.7,
+  },
+  disappointment: {
+    dominant: 'prussian_steel',
+    supporting: 'sepia_umber',
+    deep: 'sepia_umber',
+    accent: 'warm_sand_sienna',
+    wetnessDelta: 0.08,
+    capillaryOverride: 0.28,
+    scumbleBoost: 0.06,
+    bristleBoost: 0.08,
+    opacityScale: 0.82,
+    spreadScale: 0.94,
+  },
+  tenderness: {
+    dominant: 'rose_madder',
+    supporting: 'yellow_ochre',
+    deep: 'rose_madder',
+    accent: 'yellow_ochre',
+    wetnessDelta: 0.12,
+    capillaryOverride: 0.18,
+    scumbleBoost: -0.1,
+    bristleBoost: -0.14,
+    opacityScale: 0.74,
+    spreadScale: 1.06,
+  },
+  envy: {
+    dominant: 'viridian_sage',
+    supporting: 'paynes_slate',
+    deep: 'paynes_slate',
+    accent: 'terre_verte',
+    wetnessDelta: -0.2,
+    capillaryOverride: 0.92,
+    scumbleBoost: 0.12,
+    bristleBoost: 0.16,
+    opacityScale: 1.02,
+    spreadScale: 0.94,
+  },
+  pride: {
+    dominant: 'yellow_ochre',
+    supporting: 'quinacridone_gold',
+    deep: 'quinacridone_gold',
+    accent: 'nickel_azo_gold',
+    wetnessDelta: 0.02,
+    capillaryOverride: 0.44,
+    scumbleBoost: 0.04,
+    bristleBoost: 0.08,
+    opacityScale: 1.04,
+    spreadScale: 1.04,
+  },
+  relief: {
+    dominant: 'cerulean_blue',
+    supporting: 'viridian_sage',
+    deep: 'prussian_steel',
+    accent: 'viridian_sage',
+    wetnessDelta: 0.1,
+    capillaryOverride: 0.24,
+    scumbleBoost: -0.04,
+    bristleBoost: -0.04,
+    opacityScale: 0.82,
+    spreadScale: 1.12,
+  },
+};
+
 function chooseMomentPigment(
   moment: ExperienceMoment,
   role: 'dominant' | 'supporting' | 'accent',
   compRng: Rng
 ): PigmentId {
-  if (moment.motif === 'work-rhythm') {
-    return moment.emotion === 'frustration' ? 'burnt_sienna' : 'yellow_ochre';
-  }
   if (moment.motif === 'achievement-light') {
     return 'nickel_azo_gold';
   }
+  if (moment.motif === 'work-rhythm') {
+    if (moment.state === 'anger') return 'oxblood_crimson';
+    if (moment.state === 'exasperation' || moment.emotion === 'frustration') return 'burnt_sienna';
+    return 'yellow_ochre';
+  }
   if (moment.motif === 'family-warmth') {
+    if (moment.state === 'tenderness') return 'rose_madder';
     return moment.emotion === 'joy' ? 'quinacridone_gold' : 'rose_madder';
   }
+
+  const stateProfile = STATE_CRAFT_PROFILES[moment.state];
+  if (stateProfile) {
+    if (role === 'dominant') return stateProfile.dominant;
+    if (role === 'supporting') return stateProfile.supporting;
+    return stateProfile.accent;
+  }
+
   if (moment.state === 'fatigue' && moment.emotion !== 'frustration') {
     return 'natural_indigo';
   }
@@ -728,6 +890,31 @@ function buildVisualRationale(
 
   if (relationship === 'coexisting-tension') {
     return `${pigmentName} commands its own sweeping territory on the sheet so this feeling stays whole beside the tension across from it.`;
+  }
+
+  switch (moment.state) {
+    case 'anger':
+      return `Sharp, high-contrast ${pigmentName} slashes and flung pigment spray collide along dark capillary ridges to carry the heat of anger.`;
+    case 'exasperation':
+      return `Heavy, dry-dragged ${pigmentName} washes catch across rough cold-press paper grain with grinding bristle friction rather than open flow.`;
+    case 'boredom':
+      return `A pale, low-contrast horizontal veil of ${pigmentName} rests flat across the sheet with muted edges and unhurried detachment.`;
+    case 'shame':
+      return `Dense ${pigmentName} pigment pulls tightly inward with dark granulated weight, keeping a quiet ring of untouched paper around it.`;
+    case 'guilt':
+      return `Heavy ${pigmentName} settles inward with quiet gravity and dark mineral granulation beneath an uncrowded expanse of paper.`;
+    case 'disappointment':
+      return `Muted ${pigmentName} washes slump softly downward, thinning into pale fading edges as momentum drains away.`;
+    case 'tenderness':
+      return `Ultra-translucent ${pigmentName} glazes fold softly wet-into-wet with whisper-lost edges and warm pale undertones.`;
+    case 'envy':
+      return `A taut, off-center ${pigmentName} wash pulls against a crisp dark shadow seam to hold cold, asymmetric tension.`;
+    case 'pride':
+      return `Grounded ${pigmentName} rises cleanly in luminous layered glazes, carrying steady warmth upward across open light.`;
+    case 'relief':
+      return `Wide, airy ${pigmentName} washes open outward from receding dark mist like a long, unhurried exhale across the sheet.`;
+    default:
+      break;
   }
 
   switch (compositionId) {
@@ -828,6 +1015,12 @@ function assignMomentTerritories(
         m.state === 'grief' ||
         m.state === 'tension' ||
         m.state === 'overwhelm' ||
+        m.state === 'anger' ||
+        m.state === 'exasperation' ||
+        m.state === 'shame' ||
+        m.state === 'guilt' ||
+        m.state === 'disappointment' ||
+        m.state === 'envy' ||
         m.emotion === 'anxiety' ||
         m.emotion === 'melancholy' ||
         m.emotion === 'frustration';
@@ -861,6 +1054,11 @@ function assignMomentTerritories(
 
     case 'solitude':
       return moments.map((m, idx) => {
+        if (m.state === 'shame' || m.state === 'guilt') {
+          return idx === 0
+            ? { cx: 0.48 + compRng.range(-0.04, 0.04), cy: 0.6 + compRng.range(-0.03, 0.03), rx: 0.19, ry: 0.17 }
+            : { cx: 0.56 + compRng.range(-0.04, 0.04), cy: 0.56 + compRng.range(-0.03, 0.03), rx: 0.16, ry: 0.14 };
+        }
         if (m.motif === 'missing-someone' && idx === 1) {
           return { cx: 0.78 + compRng.range(-0.04, 0.04), cy: 0.32 + compRng.range(-0.04, 0.04), rx: 0.18, ry: 0.15 };
         }
@@ -990,10 +1188,18 @@ function assignMomentTerritories(
           m.emotion === 'hope' ||
           m.emotion === 'joy' ||
           m.emotion === 'calm' ||
+          m.state === 'tenderness' ||
+          m.state === 'pride' ||
+          m.state === 'relief' ||
           m.motif === 'family-warmth';
         const isHeavy =
           m.state === 'fatigue' ||
           m.state === 'grief' ||
+          m.state === 'shame' ||
+          m.state === 'guilt' ||
+          m.state === 'disappointment' ||
+          m.state === 'exasperation' ||
+          m.state === 'boredom' ||
           m.emotion === 'melancholy' ||
           m.emotion === 'anxiety';
         let slotY = 0.54;
@@ -1186,6 +1392,24 @@ export function directComposition(
     bristleTexture: number,
     localDelay: number
   ): void => {
+    const profile = STATE_CRAFT_PROFILES[region.state];
+    const contract = (pt: Point2D): Point2D =>
+      profile && profile.spreadScale < 0.85
+        ? {
+            x: region.bounds.cx + (pt.x - region.bounds.cx) * profile.spreadScale,
+            y: region.bounds.cy + (pt.y - region.bounds.cy) * profile.spreadScale,
+          }
+        : pt;
+    const widthScale = profile && profile.spreadScale < 0.85 ? 0.78 : 1;
+    const modOpacity = profile ? opacity * profile.opacityScale : opacity;
+    const modWetness = profile ? wetness + profile.wetnessDelta : wetness;
+    const modCapillary =
+      profile?.capillaryOverride !== undefined
+        ? capillary * 0.4 + profile.capillaryOverride * 0.6
+        : capillary;
+    const modScumble = profile ? scumble + profile.scumbleBoost : scumble;
+    const modBristle = profile ? bristleTexture + profile.bristleBoost : bristleTexture;
+
     const startT = clamp(region.startT + localDelay * (region.endT - region.startT) * 0.45, 0, 0.72);
     const endT = clamp(startT + 0.28, startT + 0.1, 0.94);
     flatWashes.push({
@@ -1193,18 +1417,18 @@ export function directComposition(
       regionId: region.id,
       emotion: region.emotion,
       pigmentId,
-      p0,
-      p1,
-      p2,
-      widthStart: Math.max(0.04, widthStart),
-      widthEnd: Math.max(0.04, widthEnd),
-      opacity: clamp(opacity, 0.08, 0.96),
-      wetness: clamp(wetness, 0.2, 0.98),
+      p0: contract(p0),
+      p1: contract(p1),
+      p2: contract(p2),
+      widthStart: Math.max(0.04, widthStart * widthScale),
+      widthEnd: Math.max(0.04, widthEnd * widthScale),
+      opacity: clamp(modOpacity, 0.08, 0.96),
+      wetness: clamp(modWetness, 0.2, 0.98),
       crispSide,
-      capillary: clamp(capillary, 0.04, 0.98),
+      capillary: clamp(modCapillary, 0.04, 0.98),
       granulation: clamp(granulation, 0.1, 0.98),
-      scumble: clamp(scumble, 0, 0.92),
-      bristleTexture: clamp(bristleTexture, 0, 1),
+      scumble: clamp(modScumble, 0, 0.92),
+      bristleTexture: clamp(modBristle, 0, 1),
       startT,
       endT,
       seed: texRng.int(1, 1_000_000),
@@ -1229,6 +1453,23 @@ export function directComposition(
     edgeAsymmetry = 0.62,
     baseSides = 10
   ): void => {
+    const profile = STATE_CRAFT_PROFILES[region.state];
+    const spreadScale = profile ? profile.spreadScale : 1;
+    const modOpacity = profile ? opacity * profile.opacityScale : opacity;
+    const modWetness = profile ? wetness + profile.wetnessDelta : wetness;
+    const modCapillary =
+      profile?.capillaryOverride !== undefined
+        ? capillary * 0.4 + profile.capillaryOverride * 0.6
+        : capillary;
+    const adjCx =
+      profile && profile.spreadScale < 0.85
+        ? region.bounds.cx + (cx - region.bounds.cx) * profile.spreadScale
+        : cx;
+    const adjCy =
+      profile && profile.spreadScale < 0.85
+        ? region.bounds.cy + (cy - region.bounds.cy) * profile.spreadScale
+        : cy;
+
     const pigment = getPigment(pigmentId);
     const startT = clamp(region.startT + localDelay * (region.endT - region.startT) * 0.5, 0, 0.78);
     const endT = clamp(startT + 0.25, startT + 0.08, 0.94);
@@ -1240,16 +1481,16 @@ export function directComposition(
       emotion: region.emotion,
       pigmentId,
       arcPosition: moments.find((m) => m.id === region.momentId)?.position ?? 0.5,
-      cx: clamp(cx, -0.22, 1.22),
-      cy: clamp(cy, -0.22, 1.22),
-      radiusX: Math.max(0.025, radiusX),
-      radiusY: Math.max(0.025, radiusY),
+      cx: clamp(adjCx, -0.22, 1.22),
+      cy: clamp(adjCy, -0.22, 1.22),
+      radiusX: Math.max(0.025, radiusX * spreadScale),
+      radiusY: Math.max(0.025, radiusY * spreadScale),
       rotation,
       color: pigment.previewRgb,
       coreColor: concentratePigment(pigment.previewRgb, 0.22),
-      opacity: clamp(opacity, 0.12, 0.96),
-      wetness: clamp(wetness, 0.22, 0.98),
-      capillary: clamp(capillary, 0.05, 0.98),
+      opacity: clamp(modOpacity, 0.12, 0.96),
+      wetness: clamp(modWetness, 0.22, 0.98),
+      capillary: clamp(modCapillary, 0.05, 0.98),
       granulation: clamp(granulation, 0.1, 0.98),
       crispEdgeAngle: edgeAng,
       edgeAsymmetry: clamp(edgeAsymmetry, 0, 0.92),
@@ -1297,6 +1538,15 @@ export function directComposition(
     biasAngle?: number
   ): void => {
     const pal = getPalette(region.emotion);
+    const stateProfile = STATE_CRAFT_PROFILES[region.state];
+    const stateColors: readonly RGB[] | null = stateProfile
+      ? [
+          getPigment(stateProfile.dominant).previewRgb,
+          getPigment(stateProfile.supporting).previewRgb,
+          concentratePigment(getPigment(stateProfile.deep).previewRgb, 0.2),
+          getPigment(stateProfile.accent).previewRgb,
+        ]
+      : null;
     const arcPos = moments.find((m) => m.id === region.momentId)?.position ?? 0.5;
     for (let i = 0; i < count; i++) {
       const ang =
@@ -1308,12 +1558,15 @@ export function directComposition(
       const y = cy + Math.sin(ang) * dist;
       if (x < 0.02 || x > 0.98 || y < 0.02 || y > 0.98) continue;
 
-      const rawHex = texRng.chance(0.45)
-        ? texRng.pick(pal.pools)
-        : texRng.chance(0.75)
-          ? texRng.pick(pal.washes)
-          : texRng.pick(pal.accents);
-      const color = hexToRgb(rawHex);
+      const color = stateColors
+        ? texRng.pick(stateColors)
+        : hexToRgb(
+            texRng.chance(0.45)
+              ? texRng.pick(pal.pools)
+              : texRng.chance(0.75)
+                ? texRng.pick(pal.washes)
+                : texRng.pick(pal.accents)
+          );
       const roll = texRng.next();
       const radiusNorm =
         roll < 0.72
@@ -1346,17 +1599,89 @@ export function directComposition(
   regions.forEach((region, idx) => {
     const moment = moments[idx];
     const pal: EmotionPalette = getPalette(region.emotion);
+    const stateProfile = STATE_CRAFT_PROFILES[region.state];
     const { cx, cy } = region.bounds;
-    const altPigment: PigmentId =
-      pal.pigments.pools[0] === region.pigmentId
+    const altPigment: PigmentId = stateProfile
+      ? stateProfile.supporting === region.pigmentId
+        ? stateProfile.dominant
+        : stateProfile.supporting
+      : pal.pigments.pools[0] === region.pigmentId
         ? pal.pigments.washes[Math.min(1, pal.pigments.washes.length - 1)]
         : pal.pigments.pools[0];
-    const accentPigment: PigmentId = pal.pigments.accents[0];
-    const deepPigment: PigmentId = chooseDeepChiaroscuroPigment(region.emotion);
-    const inkRgb = hexToRgb(pal.inks[0]);
-    const haloRgb = hexToRgb(pal.halos[0]);
+    const accentPigment: PigmentId = stateProfile ? stateProfile.accent : pal.pigments.accents[0];
+    const deepPigment: PigmentId = stateProfile
+      ? stateProfile.deep
+      : chooseDeepChiaroscuroPigment(region.emotion);
+    const inkRgb = stateProfile
+      ? concentratePigment(getPigment(stateProfile.deep).previewRgb, 0.28)
+      : hexToRgb(pal.inks[0]);
+    const haloRgb = stateProfile
+      ? getPigment(stateProfile.supporting).previewRgb
+      : hexToRgb(pal.halos[0]);
     const washRgb = getPigment(region.pigmentId).previewRgb;
     const deepRgb = getPigment(deepPigment).previewRgb;
+
+    // Dedicated Boredom flat-disengagement veil:
+    // Pale muted Raw Sienna Sand + Payne's Slate low-contrast horizontal bands (NEVER lush calm!).
+    if (region.state === 'boredom') {
+      const spanLeft = regions.length === 1 ? -0.06 : clamp(cx - 0.34, -0.08, 0.4);
+      const spanRight = regions.length === 1 ? 1.06 : clamp(cx + 0.34, 0.6, 1.08);
+      const midX = (spanLeft + spanRight) * 0.5;
+      pushFlatWash(
+        region,
+        'warm_sand_sienna',
+        { x: spanLeft, y: cy - 0.02 },
+        { x: midX, y: cy - 0.015 },
+        { x: spanRight, y: cy - 0.02 },
+        0.16,
+        0.16,
+        0.42,
+        0.92,
+        0,
+        0.12,
+        0.48,
+        0.22,
+        0.46,
+        0
+      );
+      pushFlatWash(
+        region,
+        'paynes_slate',
+        { x: spanLeft + 0.04, y: cy + 0.08 },
+        { x: midX, y: cy + 0.085 },
+        { x: spanRight - 0.04, y: cy + 0.08 },
+        0.1,
+        0.1,
+        0.36,
+        0.94,
+        0,
+        0.1,
+        0.52,
+        0.18,
+        0.44,
+        0.22
+      );
+      if (regions.length === 1) {
+        pushFlatWash(
+          region,
+          'warm_sand_sienna',
+          { x: 0.08, y: cy - 0.14 },
+          { x: 0.5, y: cy - 0.14 },
+          { x: 0.92, y: cy - 0.135 },
+          0.08,
+          0.08,
+          0.28,
+          0.95,
+          0,
+          0.08,
+          0.42,
+          0.16,
+          0.38,
+          0.36
+        );
+      }
+      return;
+    }
 
     // Special monumental coexisting-tension treatment (e.g. Graduation + Missing Father):
     // Radiant golden soak-stain sky above vs brooding dark mineral lower abyss below!
@@ -1593,29 +1918,32 @@ export function directComposition(
             0.68
           );
           // Single quiet Wu Guanzhong calligraphic accent line anchoring the focal space
-          wetStrokes.push(
-            makeSmoothCurveStroke(
-              wetId++,
-              region.id,
-              region.emotion,
-              moment.position,
-              cx + (anchorLeft ? 0.06 : -0.06),
-              cy - 0.04,
-              anchorLeft ? -0.42 : -2.72,
-              0.3,
-              0.16 * (anchorLeft ? -1 : 1),
-              0.05,
-              inkRgb,
-              washRgb,
-              0.014,
-              0.44,
-              0.82,
-              region.startT + 0.34,
-              Math.min(0.88, region.endT),
-              texRng,
-              true
-            )
-          );
+          // (suppressed for inward-folding shame & guilt so they stay heavy and quiet)
+          if (region.state !== 'shame' && region.state !== 'guilt') {
+            wetStrokes.push(
+              makeSmoothCurveStroke(
+                wetId++,
+                region.id,
+                region.emotion,
+                moment.position,
+                cx + (anchorLeft ? 0.06 : -0.06),
+                cy - 0.04,
+                anchorLeft ? -0.42 : -2.72,
+                0.3,
+                0.16 * (anchorLeft ? -1 : 1),
+                0.05,
+                inkRgb,
+                washRgb,
+                0.014,
+                0.44,
+                0.82,
+                region.startT + 0.34,
+                Math.min(0.88, region.endT),
+                texRng,
+                true
+              )
+            );
+          }
         } else {
           // Distant subtle echo wash across open paper
           pushBloom(
@@ -2002,8 +2330,41 @@ export function directComposition(
             0.12
           );
           // Deeply layered warm cradling mid-bloom & glowing intimate heart
-          pushBloom(region, 'focal', altPigment, cx - 0.02, cy + 0.02, 0.24, 0.2, -0.16, 0.56, 0.86, 0.38, 0.4, 0.2, Math.PI * 0.65, 0.66);
-          pushBloom(region, 'pool', deepPigment, cx + 0.02, cy, 0.14, 0.12, 0.12, 0.66, 0.82, 0.4, 0.38, 0.28, -Math.PI * 0.35, 0.6);
+          const isTenderEmbrace = region.state === 'tenderness';
+          pushBloom(
+            region,
+            'focal',
+            isTenderEmbrace ? 'rose_madder' : altPigment,
+            cx - 0.02,
+            cy + 0.02,
+            0.24,
+            0.2,
+            -0.16,
+            isTenderEmbrace ? 0.48 : 0.56,
+            isTenderEmbrace ? 0.96 : 0.86,
+            isTenderEmbrace ? 0.16 : 0.38,
+            0.34,
+            0.2,
+            Math.PI * 0.65,
+            isTenderEmbrace ? 0.36 : 0.66
+          );
+          pushBloom(
+            region,
+            'pool',
+            isTenderEmbrace ? 'yellow_ochre' : deepPigment,
+            cx + 0.02,
+            cy,
+            0.14,
+            0.12,
+            0.12,
+            isTenderEmbrace ? 0.36 : 0.66,
+            isTenderEmbrace ? 0.94 : 0.82,
+            isTenderEmbrace ? 0.16 : 0.4,
+            0.34,
+            0.28,
+            -Math.PI * 0.35,
+            isTenderEmbrace ? 0.32 : 0.6
+          );
           // Broad tender curving sable wash sweep cradling the warmth
           wetStrokes.push(
             makeSmoothCurveStroke(
@@ -2017,10 +2378,10 @@ export function directComposition(
               0.52,
               0.24,
               0.04,
-              mixRgb(inkRgb, washRgb, 0.5),
+              isTenderEmbrace ? washRgb : mixRgb(inkRgb, washRgb, 0.5),
               washRgb,
               0.046,
-              0.3,
+              isTenderEmbrace ? 0.18 : 0.3,
               0.94,
               region.startT + 0.3,
               Math.min(0.88, region.endT),
@@ -2158,9 +2519,13 @@ export function directComposition(
         );
 
         // Forceful scumbled dry-brush drags slashing across the collision axis
-        const dryPerSide = idx === 0 ? 3 : 3;
+        const isExasperationCollision = region.state === 'exasperation';
+        const isAngerCollision = region.state === 'anger';
+        const dryPerSide = isExasperationCollision ? 4 : 3;
         for (let k = 0; k < dryPerSide; k++) {
-          const ang = (isLeftSurge ? 0.48 : -0.48) + compRng.range(-0.2, 0.2);
+          const ang = isExasperationCollision
+            ? (isLeftSurge ? 0.12 : -0.12) + compRng.range(-0.12, 0.12)
+            : (isLeftSurge ? 0.48 : -0.48) + compRng.range(-0.2, 0.2);
           const len = compRng.range(0.36, 0.56);
           const scx = clamp(cx + (isLeftSurge ? 0.1 : -0.1) + compRng.range(-0.04, 0.04), 0.18, 0.82);
           const scy = clamp(cy + (k - 1) * 0.08, 0.16, 0.84);
@@ -2183,16 +2548,29 @@ export function directComposition(
             control: c,
             end: e,
             color: inkRgb,
-            widthNorm: compRng.range(0.048, 0.082),
-            bristles: 16,
-            opacity: compRng.range(0.3, 0.46),
+            widthNorm: compRng.range(0.048, isExasperationCollision ? 0.092 : 0.082),
+            bristles: isExasperationCollision ? 19 : 16,
+            opacity: compRng.range(0.3, isExasperationCollision ? 0.5 : 0.46),
             startT: clamp(region.startT + 0.28 + k * 0.06, 0.32, 0.74),
             endT: Math.min(0.9, region.endT),
             seed: texRng.int(1, 1_000_000),
           });
         }
-        pushDrip(region, isLeftSurge ? 0.44 : 0.56, 0.52, 0.22, 0.006, deepRgb, 0.42, 0.2);
-        pushSplatterCloud(region, 0.5, 0.5, 0.32, idx === 0 ? 140 : 95, surgeAngle);
+        if (!isExasperationCollision) {
+          pushDrip(region, isLeftSurge ? 0.44 : 0.56, 0.52, 0.22, 0.006, deepRgb, 0.42, 0.2);
+        }
+        const collisionSplatterCount = isExasperationCollision
+          ? idx === 0
+            ? 24
+            : 16
+          : isAngerCollision
+            ? idx === 0
+              ? 175
+              : 120
+            : idx === 0
+              ? 140
+              : 95;
+        pushSplatterCloud(region, 0.5, 0.5, 0.32, collisionSplatterCount, surgeAngle);
         break;
       }
 
@@ -2675,7 +3053,13 @@ export function directComposition(
             seed: texRng.int(1, 1_000_000),
           });
         }
-        pushSplatterCloud(region, cx, cy, 0.24, 52);
+        pushSplatterCloud(
+          region,
+          cx,
+          cy,
+          0.24,
+          region.state === 'exasperation' ? 18 : region.state === 'anger' ? 92 : 52
+        );
         break;
       }
 
@@ -2687,9 +3071,23 @@ export function directComposition(
         const isLeftSlot = cx < 0.36;
         const isRightSlot = cx > 0.64;
         const isAnxiousPhase = region.emotion === 'anxiety' || region.state === 'overwhelm';
-        const isFrustratedPhase = region.emotion === 'frustration' || region.state === 'tension';
+        const isAngerPhase = region.state === 'anger';
+        const isExasperationPhase = region.state === 'exasperation';
+        const isFrustratedPhase =
+          !isAngerPhase &&
+          !isExasperationPhase &&
+          (region.emotion === 'frustration' || region.state === 'tension');
+        const isHighFrictionPhase =
+          isAnxiousPhase ||
+          isFrustratedPhase ||
+          isAngerPhase ||
+          isExasperationPhase ||
+          region.state === 'envy';
         const isCalmPhase =
-          region.emotion === 'calm' || region.state === 'stillness' || region.state === 'relief';
+          region.emotion === 'calm' ||
+          region.state === 'stillness' ||
+          region.state === 'relief' ||
+          region.state === 'tenderness';
         const isFatiguePhase = region.state === 'fatigue';
 
         // 1. Overarching panoramic atmospheric ground veil on the first painted region to unite the sheet!
@@ -2725,9 +3123,9 @@ export function directComposition(
             0.42,
             0.26,
             isCalmPhase ? 0.38 : 0.5,
-            isAnxiousPhase || isFrustratedPhase ? 0.64 : 0.86,
+            isHighFrictionPhase ? 0.64 : 0.86,
             1,
-            isAnxiousPhase || isFrustratedPhase ? 0.78 : 0.46,
+            isHighFrictionPhase ? 0.78 : 0.46,
             0.66,
             0.24,
             0.58,
@@ -2743,7 +3141,7 @@ export function directComposition(
             0.18,
             -0.24,
             0.54,
-            isAnxiousPhase || isFrustratedPhase ? 0.62 : 0.84,
+            isHighFrictionPhase ? 0.62 : 0.84,
             0.56,
             0.7,
             0.14,
@@ -2761,9 +3159,9 @@ export function directComposition(
             0.28,
             0.46,
             isCalmPhase ? 0.4 : 0.52,
-            isAnxiousPhase || isFrustratedPhase ? 0.62 : 0.9,
+            isHighFrictionPhase ? 0.62 : 0.9,
             -1,
-            isAnxiousPhase || isFrustratedPhase ? 0.8 : 0.38,
+            isHighFrictionPhase ? 0.8 : 0.38,
             0.58,
             0.22,
             0.52,
@@ -2899,6 +3297,104 @@ export function directComposition(
               seed: texRng.int(1, 1_000_000),
             });
           }
+        } else if (isAngerPhase) {
+          // Scorching oxblood/ruby/slate slash + high-contrast capillary pool + intense directional spray
+          pushBloom(region, 'pool', deepPigment, cx, cy, 0.16, 0.12, -0.52, 0.86, 0.46, 0.95, 0.84, 0.18, -0.52, 0.86);
+          wetStrokes.push(
+            makeSmoothCurveStroke(
+              wetId++,
+              region.id,
+              region.emotion,
+              moment.position,
+              cx,
+              cy,
+              -0.52,
+              0.42,
+              0.14 * (idx % 2 === 0 ? 1 : -1),
+              0.05,
+              inkRgb,
+              deepRgb,
+              0.032,
+              0.66,
+              0.56,
+              region.startT + 0.22,
+              Math.min(0.86, region.endT),
+              texRng,
+              true
+            )
+          );
+          const [as, ac, ae] = fitCurveWithinMargin(
+            [
+              { x: cx - 0.18, y: cy + 0.13 },
+              { x: cx, y: cy - 0.02 },
+              { x: cx + 0.2, y: cy - 0.13 },
+            ],
+            0.07
+          );
+          dryBrushes.push({
+            id: dryId++,
+            regionId: region.id,
+            emotion: region.emotion,
+            arcPosition: moment.position,
+            start: as,
+            control: ac,
+            end: ae,
+            color: inkRgb,
+            widthNorm: 0.06,
+            bristles: 16,
+            opacity: 0.44,
+            startT: region.startT + 0.26,
+            endT: Math.min(0.88, region.endT),
+            seed: texRng.int(1, 1_000_000),
+          });
+          pushSplatterCloud(region, cx, cy, 0.28, 86, -0.52);
+        } else if (isExasperationPhase) {
+          // Heavy, dry grinding burnt-sienna/sepia/slate friction drags (ZERO fiery crimson spray!)
+          pushFlatWash(
+            region,
+            altPigment,
+            { x: cx - 0.22, y: cy + 0.04 },
+            { x: cx, y: cy - 0.02 },
+            { x: cx + 0.24, y: cy + 0.05 },
+            0.18,
+            0.16,
+            0.54,
+            0.48,
+            1,
+            0.78,
+            0.88,
+            0.72,
+            0.88,
+            0.16
+          );
+          for (let g = 0; g < 2; g++) {
+            const gy = cy + (g === 0 ? -0.05 : 0.06);
+            const [es, ec, ee] = fitCurveWithinMargin(
+              [
+                { x: cx - 0.2, y: gy + 0.02 },
+                { x: cx, y: gy - 0.015 },
+                { x: cx + 0.21, y: gy + 0.015 },
+              ],
+              0.07
+            );
+            dryBrushes.push({
+              id: dryId++,
+              regionId: region.id,
+              emotion: region.emotion,
+              arcPosition: moment.position,
+              start: es,
+              control: ec,
+              end: ee,
+              color: g === 0 ? inkRgb : washRgb,
+              widthNorm: 0.064,
+              bristles: 19,
+              opacity: 0.42,
+              startT: clamp(region.startT + 0.24 + g * 0.08, 0.26, 0.74),
+              endT: Math.min(0.88, region.endT),
+              seed: texRng.int(1, 1_000_000),
+            });
+          }
+          pushSplatterCloud(region, cx, cy, 0.2, 16);
         } else if (isFrustratedPhase) {
           pushBloom(region, 'pool', deepPigment, cx, cy, 0.16, 0.12, -0.46, 0.8, 0.5, 0.9, 0.84, 0.2, -0.46, 0.84);
           const [s, c, e] = fitCurveWithinMargin(
@@ -2970,7 +3466,7 @@ export function directComposition(
           if (region.emotion === 'excitement' || region.emotion === 'joy' || region.emotion === 'wonder') {
             pushSplatterCloud(region, cx, cy, 0.24, 65);
           }
-        } else {
+        } else if (region.state !== 'tenderness') {
           // Quiet horizontal calligraphic breeze accent across calm opening
           wetStrokes.push(
             makeSmoothCurveStroke(
@@ -2997,6 +3493,356 @@ export function directComposition(
           );
         }
         break;
+      }
+    }
+
+    // =========================================================================
+    // COWEN & KELTNER STATE-SPECIFIC MINERAL & BRUSH CHOREOGRAPHY (v5)
+    // Ensures distinct states never share identical wash geometry or texture!
+    // =========================================================================
+    if (compositionId !== 'stillness' && compositionId !== 'constellation') {
+      switch (region.state) {
+        case 'exasperation': {
+          // Extra heavy dry scumbled paper-tooth drag when exasperation appears outside passage
+          if (compositionId !== 'passage') {
+            pushFlatWash(
+              region,
+              'burnt_sienna',
+              { x: cx - 0.24, y: cy + 0.03 },
+              { x: cx, y: cy - 0.02 },
+              { x: cx + 0.24, y: cy + 0.04 },
+              0.2,
+              0.17,
+              0.52,
+              0.46,
+              1,
+              0.76,
+              0.9,
+              0.76,
+              0.9,
+              0.18
+            );
+            const [es, ec, ee] = fitCurveWithinMargin(
+              [
+                { x: cx - 0.22, y: cy + 0.04 },
+                { x: cx, y: cy - 0.01 },
+                { x: cx + 0.22, y: cy + 0.03 },
+              ],
+              0.07
+            );
+            dryBrushes.push({
+              id: dryId++,
+              regionId: region.id,
+              emotion: region.emotion,
+              arcPosition: moment.position,
+              start: es,
+              control: ec,
+              end: ee,
+              color: inkRgb,
+              widthNorm: 0.066,
+              bristles: 19,
+              opacity: 0.44,
+              startT: region.startT + 0.3,
+              endT: Math.min(0.9, region.endT),
+              seed: texRng.int(1, 1_000_000),
+            });
+          }
+          break;
+        }
+
+        case 'anger': {
+          // Extra scorching crimson/slate capillary slash & flung spray outside collision/passage
+          if (compositionId !== 'collision' && compositionId !== 'passage') {
+            wetStrokes.push(
+              makeSmoothCurveStroke(
+                wetId++,
+                region.id,
+                region.emotion,
+                moment.position,
+                cx,
+                cy,
+                -0.54,
+                0.42,
+                0.15,
+                0.04,
+                inkRgb,
+                getPigment('oxblood_crimson').previewRgb,
+                0.032,
+                0.66,
+                0.54,
+                region.startT + 0.24,
+                Math.min(0.86, region.endT),
+                texRng,
+                true
+              )
+            );
+            pushSplatterCloud(region, cx, cy, 0.28, 72, -0.54);
+          }
+          break;
+        }
+
+        case 'shame':
+        case 'guilt': {
+          // Inward-contracting dense dark umber/indigo core with quiet gravity & wide surrounding air
+          pushBloom(
+            region,
+            'pool',
+            region.state === 'shame' ? 'sepia_umber' : 'natural_indigo',
+            cx,
+            cy + 0.02,
+            0.13,
+            0.11,
+            0.12,
+            0.84,
+            0.68,
+            0.76,
+            0.9,
+            0.22,
+            Math.PI * 0.5,
+            0.44
+          );
+          pushDrip(region, cx - 0.02, cy + 0.05, 0.13, 0.0045, deepRgb, 0.32, 0.2);
+          break;
+        }
+
+        case 'disappointment': {
+          // Deflated downward-tapering slump in muted Prussian Steel -> Sepia Umber with soft fading edge
+          pushFlatWash(
+            region,
+            'prussian_steel',
+            { x: cx - 0.16, y: cy - 0.09 },
+            { x: cx + 0.02, y: cy + 0.02 },
+            { x: cx + 0.2, y: cy + 0.18 },
+            0.22,
+            0.09,
+            0.42,
+            0.93,
+            -1,
+            0.24,
+            0.72,
+            0.18,
+            0.42,
+            0.14
+          );
+          pushBloom(
+            region,
+            'atmosphere',
+            'sepia_umber',
+            cx + 0.08,
+            cy + 0.1,
+            0.16,
+            0.11,
+            0.28,
+            0.34,
+            0.94,
+            0.2,
+            0.66,
+            0.26,
+            Math.PI * 0.4,
+            0.46
+          );
+          pushDrip(region, cx + 0.04, cy + 0.08, 0.14, 0.0045, deepRgb, 0.24, 0.3);
+          break;
+        }
+
+        case 'tenderness': {
+          // Ultra-translucent staining Rose Madder + whisper-pale Yellow Ochre enveloping embrace with lost edges
+          pushFlatWash(
+            region,
+            'rose_madder',
+            { x: cx - 0.24, y: cy + 0.12 },
+            { x: cx, y: cy - 0.08 },
+            { x: cx + 0.24, y: cy + 0.08 },
+            0.28,
+            0.26,
+            0.44,
+            0.97,
+            0,
+            0.14,
+            0.26,
+            0.04,
+            0.22,
+            0.12
+          );
+          pushBloom(
+            region,
+            'atmosphere',
+            'yellow_ochre',
+            cx + 0.04,
+            cy - 0.03,
+            0.18,
+            0.15,
+            -0.1,
+            0.24,
+            0.96,
+            0.12,
+            0.26,
+            0.22,
+            Math.PI * 0.25,
+            0.3
+          );
+          break;
+        }
+
+        case 'envy': {
+          // Taut, asymmetric Viridian Sage + Payne's Slate sharp-edged tension wedge + crisp fine tension stroke
+          pushFlatWash(
+            region,
+            'viridian_sage',
+            { x: cx - 0.18, y: cy + 0.12 },
+            { x: cx + 0.02, y: cy - 0.06 },
+            { x: cx + 0.22, y: cy - 0.14 },
+            0.16,
+            0.24,
+            0.54,
+            0.44,
+            1,
+            0.94,
+            0.78,
+            0.26,
+            0.62,
+            0.12
+          );
+          pushBloom(
+            region,
+            'pool',
+            'paynes_slate',
+            cx + 0.06,
+            cy - 0.02,
+            0.12,
+            0.085,
+            -0.42,
+            0.72,
+            0.46,
+            0.94,
+            0.82,
+            0.22,
+            -0.42,
+            0.9
+          );
+          wetStrokes.push(
+            makeSmoothCurveStroke(
+              wetId++,
+              region.id,
+              region.emotion,
+              moment.position,
+              cx + 0.02,
+              cy,
+              -0.46,
+              0.36,
+              0.1,
+              0.02,
+              inkRgb,
+              getPigment('viridian_sage').previewRgb,
+              0.014,
+              0.56,
+              0.52,
+              region.startT + 0.28,
+              Math.min(0.88, region.endT),
+              texRng,
+              true
+            )
+          );
+          break;
+        }
+
+        case 'pride': {
+          // Grounded Yellow Ochre base rising into luminous expanding Quinacridone Gold lift
+          pushFlatWash(
+            region,
+            'quinacridone_gold',
+            { x: cx - 0.16, y: cy + 0.14 },
+            { x: cx, y: cy - 0.02 },
+            { x: cx + 0.22, y: cy - 0.2 },
+            0.18,
+            0.3,
+            0.5,
+            0.86,
+            1,
+            0.42,
+            0.44,
+            0.16,
+            0.46,
+            0.12
+          );
+          pushBloom(
+            region,
+            'focal',
+            'yellow_ochre',
+            cx - 0.04,
+            cy + 0.06,
+            0.16,
+            0.12,
+            -0.36,
+            0.62,
+            0.82,
+            0.46,
+            0.58,
+            0.2,
+            -0.36,
+            0.64
+          );
+          break;
+        }
+
+        case 'relief': {
+          // Receding pale Prussian Steel mist opening wide into luminous Cerulean Blue + Viridian Sage exhale
+          pushBloom(
+            region,
+            'atmosphere',
+            'prussian_steel',
+            clamp(cx - 0.16, 0.08, 0.78),
+            cy + 0.04,
+            0.14,
+            0.12,
+            0.12,
+            0.3,
+            0.95,
+            0.22,
+            0.66,
+            0.06,
+            Math.PI,
+            0.52
+          );
+          pushFlatWash(
+            region,
+            'cerulean_blue',
+            { x: cx - 0.12, y: cy + 0.04 },
+            { x: cx + 0.08, y: cy - 0.04 },
+            { x: cx + 0.34, y: cy - 0.08 },
+            0.18,
+            0.34,
+            0.4,
+            0.95,
+            -1,
+            0.22,
+            0.56,
+            0.12,
+            0.34,
+            0.16
+          );
+          pushBloom(
+            region,
+            'atmosphere',
+            'viridian_sage',
+            clamp(cx + 0.12, 0.2, 0.92),
+            cy - 0.04,
+            0.2,
+            0.14,
+            -0.12,
+            0.34,
+            0.95,
+            0.2,
+            0.6,
+            0.24,
+            -0.2,
+            0.48
+          );
+          break;
+        }
+
+        default:
+          break;
       }
     }
 
