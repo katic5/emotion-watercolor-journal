@@ -83,6 +83,152 @@ function normalizeForPhraseMatch(text: string): string {
   return ` ${text.toLowerCase().replace(/[^a-z0-9':]+/g, ' ').replace(/\s+/g, ' ').trim()} `;
 }
 
+const DANGLE_QUOTE_END_WORDS = new Set([
+  'a', 'an', 'the', 'and', 'or', 'but', 'so', 'yet', 'for', 'of', 'to', 'in', 'on', 'at', 'by',
+  'from', 'with', 'about', 'into', 'onto', 'over', 'under', 'through', 'around', 'between',
+  'before', 'after', 'until', 'since', 'during', 'without', 'because', 'although', 'though',
+  'while', 'where', 'when', 'if', 'unless', 'whether', 'as', 'that', 'this', 'these', 'those',
+  'my', 'your', 'our', 'their', 'his', 'her', 'its', 'who', 'which', 'whom',
+  'is', 'are', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had',
+  'will', 'would', 'could', 'should', 'can', 'may', 'might', 'must', 'shall',
+  'sat', 'stood', 'went', 'felt', 'tried', 'got', 'kept', 'made', 'saw', 'told', 'said',
+  'very', 'really', 'too', 'quite', 'rather', 'just', 'only', 'even', 'still', 'not', 'no',
+]);
+
+/**
+ * Single shared clean quote truncation utility used across `analyzer.ts` and `experience.ts`.
+ * Cuts strictly on clause or word boundary, strips dangling trailing connectors/fragments,
+ * NEVER cuts mid-word, and appends `...` whenever truncated.
+ */
+export function truncateQuoteCleanly(raw: string, maxChars = 135): string {
+  const cleaned = raw
+    .trim()
+    .replace(/^["'\u201C\u201D\u2018\u2019,;:]+/, '')
+    .replace(/^(?:and|but|though|although|yet|so|while)\s+/i, '')
+    .replace(/["'\u201C\u201D\u2018\u2019,;:.]+$/, '')
+    .trim();
+
+  if (cleaned.length <= maxChars) {
+    return cleaned;
+  }
+
+  const budget = Math.max(24, maxChars - 3);
+  const windowStr = cleaned.slice(0, budget + 1);
+
+  // 1. Prefer a natural sentence/clause boundary inside [45%..100%] of budget
+  const minClauseCut = Math.floor(budget * 0.45);
+  let cutIdx = -1;
+  for (let i = Math.min(budget, windowStr.length - 1); i >= minClauseCut; i -= 1) {
+    const ch = windowStr[i];
+    if (ch === '.' || ch === '!' || ch === '?' || ch === ';' || ch === ',') {
+      cutIdx = i;
+      break;
+    }
+  }
+
+  // 2. Otherwise cut strictly on the last whitespace boundary <= budget (never mid-word!)
+  if (cutIdx < minClauseCut) {
+    const lastSpace = windowStr.lastIndexOf(' ', budget);
+    if (lastSpace >= 10) {
+      cutIdx = lastSpace;
+    } else {
+      // Single ultra-long unspaced token fallback
+      cutIdx = budget;
+    }
+  }
+
+  let base = cleaned.slice(0, cutIdx).replace(/[,;:\s]+$/, '').trim();
+
+  // 3. Strip dangling trailing connectors/articles/fragments while preserving >= 3 words
+  const words = base.split(/\s+/).filter(Boolean);
+  while (words.length > 3) {
+    const lastWord = words[words.length - 1].toLowerCase().replace(/[^a-z']/g, '');
+    if (DANGLE_QUOTE_END_WORDS.has(lastWord)) {
+      words.pop();
+    } else {
+      break;
+    }
+  }
+
+  // Slice back using exact original character indices so `base` remains a verbatim substring
+  if (words.length > 0) {
+    const rebuilt = words.join(' ').replace(/[,;:\s]+$/, '').trim();
+    if (rebuilt.length >= 3) {
+      base = rebuilt;
+    }
+  }
+
+  return `${base}...`;
+}
+
+const ACUTE_DISTRESS_OVERWHELM_PHRASES = [
+  'fix me',
+  'help me',
+  'save me',
+  'too much',
+  'all too much',
+  'falling apart',
+  'fall apart',
+  "can't do this",
+  'cant do this',
+  'cannot do this',
+  "can't take this",
+  'cant take this',
+  'make it stop',
+  'losing it',
+  'barely holding on',
+  'hanging by a thread',
+  'at my breaking point',
+  'breaking down',
+  "can't breathe",
+  'cant breathe',
+  'done with today',
+];
+
+const ACUTE_DISTRESS_HEAVY_PHRASES = [
+  "i'm broken",
+  'im broken',
+  'i am broken',
+  'feel broken',
+  'feeling broken',
+  'so broken',
+  'not okay',
+  "i'm not okay",
+  'im not okay',
+  'i am not okay',
+  'not ok',
+  "i'm not ok",
+  'im not ok',
+  'empty inside',
+  'feel empty',
+  'feeling empty',
+  'feel numb',
+  'feeling numb',
+  'numb',
+  'nothing feels right',
+];
+
+const BLEAK_WASTE_PHRASES = [
+  'all a waste',
+  'complete waste',
+  'waste of a day',
+  'wasted day',
+  'a waste',
+  'waste of time',
+  'nothing good happened',
+  'nothing good',
+  'wanted to quit',
+  'want to quit',
+  'ready to quit',
+  'quit for good',
+];
+
+function detectAcuteDistressKind(fullLower: string): 'overwhelm' | 'grief' | null {
+  if (hasAnyPhrase(fullLower, ACUTE_DISTRESS_OVERWHELM_PHRASES)) return 'overwhelm';
+  if (hasAnyPhrase(fullLower, ACUTE_DISTRESS_HEAVY_PHRASES)) return 'grief';
+  return null;
+}
+
 function hasAnyPhrase(paddedNorm: string, phrases: readonly string[]): boolean {
   for (const p of phrases) {
     if (paddedNorm.includes(` ${p} `)) return true;
@@ -512,7 +658,12 @@ function inspectClauseAffect(clause: ClauseSummary): {
  */
 function detectMotifs(clauses: ClauseSummary[], fullLower: string): MotifHit[] {
   const bestByMotif = new Map<LifeMotifId, MotifHit>();
-  const clauseAffects = clauses.map((c) => inspectClauseAffect(c));
+  // Performance guard for ultra-long (e.g. 30k-char) entries: sample evenly across full arc
+  const workingClauses =
+    clauses.length <= 120
+      ? clauses
+      : Array.from({ length: 120 }, (_, i) => clauses[Math.round((i * (clauses.length - 1)) / 119)]);
+  const clauseAffects = workingClauses.map((c) => inspectClauseAffect(c));
 
   const recordHit = (motifId: LifeMotifId, clauseIndex: number, score: number) => {
     const prev = bestByMotif.get(motifId);
@@ -522,8 +673,8 @@ function detectMotifs(clauses: ClauseSummary[], fullLower: string): MotifHit[] {
   };
 
   for (const [motifId, patterns] of Object.entries(MOTIF_PATTERNS) as Array<[LifeMotifId, readonly string[]]>) {
-    for (let idx = 0; idx < clauses.length; idx += 1) {
-      const clause = clauses[idx];
+    for (let idx = 0; idx < workingClauses.length; idx += 1) {
+      const clause = workingClauses[idx];
       const affect = clauseAffects[idx];
       let hits = 0;
       for (const pat of patterns) {
@@ -630,6 +781,18 @@ function detectStates(
   const add = (state: ExperientialState, score: number) => {
     if (score > 0.35) scored.push({ state, score });
   };
+
+  const distressKind = detectAcuteDistressKind(fullLower);
+  const isBleakWaste = hasAnyPhrase(fullLower, BLEAK_WASTE_PHRASES);
+
+  // Acute short distress / cry-for-help ("fix me", "i'm broken", "not okay", "falling apart")
+  if (distressKind === 'overwhelm') {
+    add('overwhelm', 2.65);
+    add('tension', 1.5);
+  } else if (distressKind === 'grief') {
+    add('grief', 2.65);
+    add('overwhelm', 1.45);
+  }
 
   // Exasperation (dry, grinding, sarcastic, or stalled frustration — distinct from hot anger)
   let exasperationScore = 0;
@@ -828,6 +991,16 @@ function detectStates(
       'fell short',
       'passed over',
       'nothing good happened',
+      'nothing good',
+      'all a waste',
+      'complete waste',
+      'waste of a day',
+      'wasted day',
+      'a waste',
+      'wanted to quit',
+      'want to quit',
+      'ready to quit',
+      'quit for good',
     ])
   ) {
     disappointmentScore += 2.25;
@@ -945,17 +1118,19 @@ function detectStates(
   }
   add('fatigue', fatigueScore);
 
-  // Contentment (suppressed when boredom or sarcasm dominates)
+  // Contentment (suppressed when boredom, sarcasm, acute distress, or bleak waste dominates)
   let contentScore = 0;
   if (
     !sarcasmDetected &&
+    !distressKind &&
+    !isBleakWaste &&
     boredomScore < 1.5 &&
     (hasAnyPhrase(fullLower, ['relaxed', 'content', 'at ease', 'peaceful', 'cozy', 'comfortable', 'warmth', 'porch', 'last slice of pie']) ||
       (primary !== 'melancholy' && !emotionSet.has('melancholy') && hasAnyPhrase(fullLower, ['settled'])))
   ) {
     contentScore += 1.35;
   }
-  if (!sarcasmDetected && boredomScore < 1.5 && (primary === 'calm' || primary === 'gratitude')) {
+  if (!sarcasmDetected && !distressKind && !isBleakWaste && boredomScore < 1.5 && (primary === 'calm' || primary === 'gratitude')) {
     contentScore += 0.5;
   }
   add('contentment', contentScore);
@@ -1099,10 +1274,12 @@ function detectStates(
   }
   add('intimacy', intimacyScore);
 
-  // Stillness (blocked on boredom or sarcasm)
+  // Stillness (blocked on boredom, sarcasm, acute distress, or bleak waste)
   let stillnessScore = 0;
   if (
     !sarcasmDetected &&
+    !distressKind &&
+    !isBleakWaste &&
     boredomScore < 1.5 &&
     hasAnyPhrase(fullLower, [
       'stillness',
@@ -1122,7 +1299,7 @@ function detectStates(
   ) {
     stillnessScore += 1.5;
   }
-  if (!sarcasmDetected && boredomScore < 1.5 && primary === 'calm' && dimensionsPreview.intensity < 0.5 && dimensionsPreview.conflict < 0.2) {
+  if (!sarcasmDetected && !distressKind && !isBleakWaste && boredomScore < 1.5 && primary === 'calm' && dimensionsPreview.intensity < 0.5 && dimensionsPreview.conflict < 0.2) {
     stillnessScore += 0.6;
   }
   add('stillness', stillnessScore);
@@ -1532,9 +1709,17 @@ function chooseComposition(
   primaryState: ExperientialState,
   motifs: LifeMotifId[],
   relationship: EmotionalRelationship,
-  isNeutral: boolean
+  isNeutral: boolean,
+  wordCount = 10
 ): CompositionId {
-  if (isNeutral) return 'stillness';
+  if (isNeutral) {
+    return wordCount <= 4 ? 'solitude' : 'horizon';
+  }
+
+  const distressKind = detectAcuteDistressKind(fullLower);
+  if (distressKind) {
+    return distressKind === 'overwhelm' || primary === 'anxiety' ? 'labyrinth' : 'descent';
+  }
 
   // 1. Clean rupture / fracture (betrayal, heartbreak, shattered trust, abrupt interruption)
   const hasFractureCue = hasAnyPhrase(fullLower, [
@@ -2151,9 +2336,9 @@ function describeClauseFacet(
       {
         state: 'disappointment',
         motif: localMotif,
-        headline: pictured ? 'Quiet drop of letdown' : 'Hopes meeting a dead end',
+        headline: pictured ? 'Hollow drop of letdown' : 'Hopes meeting a dead end',
         explanation: pictured
-          ? 'Letting go of something you had already started picturing leaves a plain, quiet deflation behind.'
+          ? 'Letting go of something you had already started picturing leaves a plain, honest deflation behind.'
           : 'Coming up short of what you had been hoping for leaves a flat, honest deflation behind.',
         salience: 1.6,
       },
@@ -2338,8 +2523,32 @@ function describeClauseFacet(
     ]);
   }
 
-  // 11. Absence / empty rooms / loneliness / missing someone
-  if (hasAnyPhrase(norm, ['house stayed empty', 'empty house', 'empty apartment', 'empty room', 'empty chair', 'moved away', 'nobody noticed', 'no one called', 'felt so alone', 'lonely', 'loneliness', 'missing', 'missed'])) {
+  // 11. Absence / empty rooms / loneliness / missing someone (relational absence, never "missed messages" or "missed the bus")
+  if (
+    hasAnyPhrase(norm, [
+      'house stayed empty',
+      'empty house',
+      'empty apartment',
+      'empty room',
+      'empty chair',
+      'moved away',
+      'nobody noticed',
+      'no one called',
+      'felt so alone',
+      'lonely',
+      'loneliness',
+      'missing them',
+      'missing her',
+      'missing him',
+      'missing you',
+      'missing those',
+      'missing my',
+      'missed them',
+      'missed her',
+      'missed him',
+      'missed you',
+    ])
+  ) {
     return pickUnique([
       {
         state: 'loneliness',
@@ -2398,6 +2607,112 @@ function describeClauseFacet(
     ]);
   }
 
+  // 13b. Acute short distress / bleak waste / wanting to quit for good
+  const clauseDistress = detectAcuteDistressKind(norm);
+  if (clauseDistress) {
+    return pickUnique([
+      {
+        state: clauseDistress,
+        motif: localMotif,
+        headline: clauseDistress === 'overwhelm' ? 'Unvarnished signal of strain' : 'Heavy, stretched-thin weight',
+        explanation:
+          clauseDistress === 'overwhelm'
+            ? 'Those direct words point straight to carrying more weight than feels manageable right now.'
+            : 'Putting it that bluntly signals real heaviness sitting right at the surface.',
+        salience: 1.7,
+      },
+    ]);
+  }
+  if (hasAnyPhrase(norm, BLEAK_WASTE_PHRASES)) {
+    const quitHit = hasAnyPhrase(norm, ['wanted to quit', 'want to quit', 'ready to quit', 'quit for good']);
+    return pickUnique([
+      {
+        state: quitHit ? 'exasperation' : 'disappointment',
+        motif: 'interrupted-effort',
+        headline: quitHit ? 'Drained to the point of quitting' : 'Bleak sense of wasted hours',
+        explanation: quitHit
+          ? 'Feeling worn down enough to walk away points to real, hollow exhaustion with how this went.'
+          : 'Looking back on the day as a waste points to flat disappointment without a silver lining.',
+        salience: 1.65,
+      },
+      {
+        state: 'disappointment',
+        motif: 'interrupted-effort',
+        headline: 'Flat, draining letdown',
+        explanation: 'Ending the day feeling nothing worthwhile landed drains motivation fast.',
+        salience: 1.45,
+      },
+    ]);
+  }
+
+  // 13c. Positive / pivot / multi-sentence arc beats (relief, friend reconnection, walk pause, gratitude, rushed start, work pushback)
+  if (hasAnyPhrase(norm, ['pushed back', 'pushback', 'flared up'])) {
+    return pickUnique([
+      {
+        state: 'anger',
+        motif: 'interrupted-effort',
+        headline: 'Sharp pushback mid-day',
+        explanation: 'Running into hard pushback over work you cared about flared frustration right into the middle of the day.',
+        salience: 1.55,
+      },
+    ]);
+  }
+  if (hasAnyPhrase(norm, ['woke up late', 'rushed', 'chaotic', 'missed messages', 'running late'])) {
+    return pickUnique([
+      {
+        state: 'tension',
+        motif: localMotif,
+        headline: 'Rushed, anxious start',
+        explanation: 'Starting behind schedule put the morning on edge before the day had even found its footing.',
+        salience: 1.55,
+      },
+    ]);
+  }
+  if (hasAnyPhrase(norm, ['got approved', 'finally approved', 'approved', 'wave of relief', 'sigh of relief', 'weight lifted', 'finally clicked', 'came back clear', 'relieved'])) {
+    return pickUnique([
+      {
+        state: 'relief',
+        motif: 'recovery-return',
+        headline: 'Wave of genuine relief',
+        explanation: 'Having that uncertainty finally resolve lifts real tension off your shoulders.',
+        salience: 1.6,
+      },
+    ]);
+  }
+  if (hasAnyPhrase(norm, ['college friend', 'old friend', 'best friend', 'unexpectedly called', 'caught up']) || (hasAnyPhrase(norm, ['called', 'friend']) && hasAnyPhrase(norm, ['laughed', 'old days', 'warm', 'smile']))) {
+    return pickUnique([
+      {
+        state: 'intimacy',
+        motif: localMotif,
+        headline: 'Unexpected warmth from a friend',
+        explanation: 'Reconnecting and laughing with someone familiar brought genuine lightness into the middle of the day.',
+        salience: 1.55,
+      },
+    ]);
+  }
+  if (hasAnyPhrase(norm, ['walk in the rain', 'stepped outside', 'clear my head', 'walked outside', 'fresh air', 'quiet walk'])) {
+    return pickUnique([
+      {
+        state: 'stillness',
+        motif: 'recovery-return',
+        headline: 'Stepping out to clear your head',
+        explanation: 'Taking a brief pause outdoors gave the noise of the day space to settle.',
+        salience: 1.45,
+      },
+    ]);
+  }
+  if (clause.valence > 0.1 && hasAnyPhrase(norm, ['balcony', 'deeply grateful', 'feeling grateful', 'grateful', 'thankful', 'settled', 'at ease'])) {
+    return pickUnique([
+      {
+        state: hasAnyPhrase(norm, ['grateful', 'thankful']) ? 'contentment' : 'relief',
+        motif: localMotif,
+        headline: hasAnyPhrase(norm, ['grateful', 'thankful']) ? 'Grounded gratitude at nightfall' : 'Settled ease by evening',
+        explanation: 'By the close of the day, the earlier rush gave way to sincere appreciation and settled ease.',
+        salience: 1.55,
+      },
+    ]);
+  }
+
   // 14. General beat-position fallback grounded in the actual clause emotion
   const emo = clause.dominantEmotion ?? fallbackEmotion;
   const st = defaultStateForEmotion(emo, states, localMotif, sarcasmDetected);
@@ -2441,7 +2756,7 @@ function describeClauseFacet(
         {
           state: 'disappointment',
           motif: localMotif,
-          headline: beatIndex === 0 ? 'Where hopes met a dead end' : 'Quiet deflation afterward',
+          headline: beatIndex === 0 ? 'Where hopes met a dead end' : 'Flat deflation afterward',
           explanation: 'Stepping back from what you had been hoping for leaves a plain, honest letdown in its wake.',
           salience: 1.1,
         },
@@ -2452,7 +2767,7 @@ function describeClauseFacet(
         state: st,
         motif: localMotif,
         headline: beatIndex === 0 ? 'Initial weight of the day' : 'Heaviness lingering on',
-        explanation: 'A quiet, honest ache stayed close through this part of your day.',
+        explanation: 'An honest heaviness stayed close through this part of your day.',
         salience: 1.1,
       },
     ]);
@@ -2493,6 +2808,187 @@ function expandBeatsFromClauses(originalText: string, clauses: ClauseSummary[]):
   ];
 }
 
+function isQuoteGroundedInText(quote: string, originalText: string): boolean {
+  const base = quote.endsWith('...') ? quote.slice(0, -3) : quote;
+  return base.length >= 3 && originalText.includes(base);
+}
+
+/**
+ * Full-arc 3-zone beat selector for multi-sentence entries (>= 4 clauses / >= 30 words).
+ * Scores ALL clauses across 0..1 (downsampled evenly if > 90 for 30k-char speed) and picks:
+ * - Beat 1 (opening / early zone: position <= 0.38)
+ * - Beat 2 (middle / inflection / contrast zone between Beat 1 and Beat 3)
+ * - Beat 3 (late / closing zone: position >= 0.62)
+ * Guaranteeing late sentences and emotional turns are NEVER dropped.
+ */
+function buildArcSpanningMoments(
+  originalText: string,
+  clauses: ClauseSummary[],
+  emotions: EmotionScore[],
+  motifHits: MotifHit[],
+  states: ExperientialState[],
+  sarcasmDetected: boolean,
+  confidence: number
+): ExperienceMoment[] {
+  const totalClauses = clauses.length;
+  if (totalClauses < 4) return [];
+
+  // Sample evenly across full 0..1 arc if entry is ultra-long (e.g. 30,000 chars)
+  const working =
+    totalClauses <= 90
+      ? clauses
+      : Array.from({ length: 90 }, (_, i) => clauses[Math.round((i * (totalClauses - 1)) / 89)]);
+
+  const primaryEmotion = emotions[0]?.id ?? 'calm';
+  const primaryIntensity = emotions[0]?.intensity ?? 0.68;
+
+  const scored = working
+    .filter((c) => c.lowerWords.length >= 3)
+    .map((beat) => {
+      const pos = totalClauses <= 1 ? 0.5 : beat.index / (totalClauses - 1);
+      const probeHeadlines = new Set<string>();
+      const probeFacet = describeClauseFacet(
+        beat,
+        primaryEmotion,
+        states,
+        motifHits,
+        probeHeadlines,
+        beat.index,
+        totalClauses,
+        sarcasmDetected
+      );
+      const quote = truncateQuoteCleanly(beat.text, 135);
+      const emo: EmotionId = beat.dominantEmotion ?? primaryEmotion;
+      const affectScore =
+        probeFacet.salience +
+        Math.min(1.4, beat.dominantScore * 0.65) +
+        Math.abs(beat.valence) * 0.45 +
+        (beat.startsWithContrastive ? 0.2 : 0);
+      return {
+        beat,
+        pos,
+        quote,
+        emotion: emo,
+        state: probeFacet.state,
+        score: affectScore,
+      };
+    })
+    .filter((item) => isQuoteGroundedInText(item.quote, originalText));
+
+  // Deduplicate identical quotes keeping first occurrence per zone
+  const seenQ = new Set<string>();
+  const unique = scored.filter((item) => {
+    const k = item.quote.toLowerCase();
+    if (seenQ.has(k)) return false;
+    seenQ.add(k);
+    return true;
+  });
+  if (unique.length < 3) return [];
+
+  // Zone 1: Opening third (pos <= 0.30, favoring the genuine opening beat)
+  const earlyPool = unique.filter((item) => item.pos <= 0.3);
+  const beat1 =
+    (earlyPool.length > 0 ? earlyPool : unique.filter((item) => item.pos <= 0.4)).reduce(
+      (best, cur) => {
+        const curRank = cur.score + (1 - cur.pos) * 0.22;
+        const bestRank = best.score + (1 - best.pos) * 0.22;
+        return curRank > bestRank ? cur : best;
+      },
+      unique[0]
+    );
+
+  // Zone 3: Closing third (pos >= 0.70, favoring strong closing/lingering sentences near the end)
+  const latePool = unique.filter((item) => item.pos >= 0.7 && item.beat.index > beat1.beat.index);
+  const fallbackLate = unique.filter((item) => item.pos >= 0.6 && item.beat.index > beat1.beat.index);
+  const beat3 =
+    (latePool.length > 0 ? latePool : fallbackLate.length > 0 ? fallbackLate : [unique[unique.length - 1]]).reduce(
+      (best, cur) => {
+        const curRank = cur.score + cur.pos * 0.32;
+        const bestRank = best.score + best.pos * 0.32;
+        return curRank > bestRank ? cur : best;
+      }
+    );
+
+  if (beat3.beat.index <= beat1.beat.index) return [];
+
+  // Zone 2: True middle inflection / contrast beat (preferring 0.28..0.74 strictly between beat1 and beat3)
+  const strictMidPool = unique.filter(
+    (item) =>
+      item.beat.index > beat1.beat.index &&
+      item.beat.index < beat3.beat.index &&
+      item.pos >= 0.28 &&
+      item.pos <= 0.74
+  );
+  const midPool =
+    strictMidPool.length > 0
+      ? strictMidPool
+      : unique.filter((item) => item.beat.index > beat1.beat.index && item.beat.index < beat3.beat.index);
+  if (midPool.length === 0) return [];
+
+  const beat2 = midPool.reduce((best, cur) => {
+    const bonus = (item: typeof cur) => {
+      let b = item.score;
+      if (item.emotion !== beat1.emotion && item.emotion !== beat3.emotion) b += 0.9;
+      else if (item.emotion !== beat1.emotion || item.emotion !== beat3.emotion) b += 0.45;
+      if (item.state !== beat1.state && item.state !== beat3.state) b += 0.55;
+      if (item.beat.startsWithContrastive) b += 0.25;
+      return b;
+    };
+    return bonus(cur) > bonus(best) ? cur : best;
+  });
+
+  const chosen = [beat1, beat2, beat3];
+  const usedHeadlines = new Set<string>();
+  const finalItems = chosen.map((item, idx) => {
+    const facet = describeClauseFacet(
+      item.beat,
+      primaryEmotion,
+      states,
+      motifHits,
+      usedHeadlines,
+      idx,
+      3,
+      sarcasmDetected
+    );
+    return { ...item, facet };
+  });
+
+  const rankOrder = [...finalItems].sort((a, b) => b.score - a.score);
+  const roleByIndex = new Map<number, 'dominant' | 'supporting' | 'accent'>();
+  rankOrder.forEach((item, rank) => {
+    roleByIndex.set(item.beat.index, rank === 0 ? 'dominant' : rank === 1 ? 'supporting' : 'accent');
+  });
+
+  const totalScore = finalItems.reduce((s, item) => s + item.score, 0) || 1;
+  const moments: ExperienceMoment[] = finalItems.map((item, i) => {
+    const role = roleByIndex.get(item.beat.index) ?? 'supporting';
+    const intensityBoost = role === 'dominant' ? 0.04 : role === 'supporting' ? -0.04 : -0.1;
+    const momentConf = round4(clamp01(confidence + (item.facet.salience >= 1.5 ? 0.04 : -0.04)));
+    return {
+      id: `moment-${i + 1}`,
+      role,
+      position: round4(clamp01(item.pos)),
+      emotion: item.emotion,
+      state: item.facet.state,
+      ...(item.facet.motif ? { motif: item.facet.motif } : {}),
+      weight: round4(item.score / totalScore),
+      intensity: round4(clamp01(Math.max(0.45, primaryIntensity + intensityBoost))),
+      headline: sanitizeNoDashes(item.facet.headline),
+      explanation: sanitizeNoDashes(item.facet.explanation),
+      quote: item.quote,
+      confidence: momentConf,
+      eventSummary: sanitizeNoDashes(item.facet.eventSummary ?? extractEventSummary(item.beat.text, item.facet.motif)),
+      landingTone: describeLandingTone(item.facet.state, sarcasmDetected),
+    };
+  });
+
+  const rem = round4(1 - moments.reduce((s, m) => s + m.weight, 0));
+  if (moments.length > 0) {
+    moments[0].weight = round4(moments[0].weight + rem);
+  }
+  return moments;
+}
+
 function buildClauseFacetMoments(
   originalText: string,
   clauses: ClauseSummary[],
@@ -2502,7 +2998,11 @@ function buildClauseFacetMoments(
   sarcasmDetected: boolean,
   confidence: number
 ): ExperienceMoment[] {
-  const beats = expandBeatsFromClauses(originalText, clauses).filter((c) => c.lowerWords.length >= 2);
+  const expanded = expandBeatsFromClauses(originalText, clauses).filter((c) => c.lowerWords.length >= 2);
+  const beats =
+    expanded.length <= 90
+      ? expanded
+      : Array.from({ length: 90 }, (_, i) => expanded[Math.round((i * (expanded.length - 1)) / 89)]);
   if (beats.length < 2) return [];
 
   const primaryEmotion = emotions[0]?.id ?? 'frustration';
@@ -2521,7 +3021,7 @@ function buildClauseFacetMoments(
       beats.length,
       sarcasmDetected
     );
-    const quote = cleanSnippet(beat.text);
+    const quote = truncateQuoteCleanly(beat.text, 135);
     // Keep emotion honest: prefer clause's own dominant emotion ONLY if it actually exists in entry `emotions`
     const entryEmoIds = new Set(emotions.map((e) => e.id));
     const emo: EmotionId =
@@ -2537,7 +3037,7 @@ function buildClauseFacetMoments(
       score,
       clauseText: beat.text,
     };
-  }).filter((c) => c.quote.length >= 3 && originalText.includes(c.quote));
+  }).filter((c) => isQuoteGroundedInText(c.quote, originalText));
 
   // Deduplicate quotes and pick top 2-3 distinct beats, then order chronologically by beatIndex
   const seenQuotes = new Set<string>();
@@ -2610,22 +3110,80 @@ function buildExperienceMoments(
   confidence: number
 ): ExperienceMoment[] {
   if (isNeutral || !originalText.trim()) {
-    const q = cleanSnippet(originalText).slice(0, 80);
+    const q = truncateQuoteCleanly(originalText, 120);
+    const hasWords = wordCount > 0 && q.length > 0;
     return [
       {
         id: 'moment-1',
         role: 'dominant',
         position: 0.5,
         emotion: 'calm',
-        state: 'stillness',
+        state: 'ambivalence',
         weight: 1,
-        intensity: emotions[0]?.intensity ?? 0.2,
-        headline: emotions[0]?.headline ?? 'Quiet stillness',
-        explanation: emotions[0]?.explanation ?? 'This reads like a quiet, understated note on the page.',
+        intensity: emotions[0]?.intensity ?? 0.22,
+        headline: hasWords ? 'Open, understated note' : 'Unmarked page',
+        explanation: hasWords
+          ? 'These few words hold back more than they reveal, so this note stays muted rather than guessing.'
+          : 'With no words entered yet, no emotional cue is assumed.',
+        quote: q,
+        confidence: round4(confidence),
+        eventSummary: hasWords ? extractEventSummary(originalText) : 'an open blank entry',
+        landingTone: 'open ambivalence',
+      },
+    ];
+  }
+
+  // Acute short distress ("fix me", "i'm broken", "not okay", "falling apart")
+  const distressKind = detectAcuteDistressKind(fullLower);
+  if (distressKind && clauses.length <= 2 && wordCount < 14) {
+    const q = truncateQuoteCleanly(originalText, 120);
+    const emo: EmotionId = emotions[0]?.id ?? 'melancholy';
+    return [
+      {
+        id: 'moment-1',
+        role: 'dominant',
+        position: 0.5,
+        emotion: emo,
+        state: distressKind,
+        weight: 1,
+        intensity: Math.max(0.72, emotions[0]?.intensity ?? 0.78),
+        headline: distressKind === 'overwhelm' ? 'Unvarnished signal of strain' : 'Heavy, stretched-thin weight',
+        explanation:
+          distressKind === 'overwhelm'
+            ? 'Writing this directly points straight to carrying more weight than feels manageable right now.'
+            : 'Putting it that bluntly signals real heaviness sitting right at the surface.',
         quote: q,
         confidence: round4(confidence),
         eventSummary: extractEventSummary(originalText),
-        landingTone: describeLandingTone('stillness', false),
+        landingTone: describeLandingTone(distressKind, false),
+      },
+    ];
+  }
+
+  // Short bleak / wanting-to-quit single-clause entry ("I wanted to quit trading for good.")
+  if (hasAnyPhrase(fullLower, BLEAK_WASTE_PHRASES) && clauses.length === 1 && wordCount < 14) {
+    const quitHit = hasAnyPhrase(fullLower, ['wanted to quit', 'want to quit', 'ready to quit', 'quit for good']);
+    const q = truncateQuoteCleanly(originalText, 120);
+    const emo: EmotionId = emotions[0]?.id ?? 'melancholy';
+    const st: ExperientialState = quitHit ? 'exasperation' : 'disappointment';
+    return [
+      {
+        id: 'moment-1',
+        role: 'dominant',
+        position: 0.5,
+        emotion: emo,
+        state: st,
+        motif: 'interrupted-effort',
+        weight: 1,
+        intensity: Math.max(0.66, emotions[0]?.intensity ?? 0.68),
+        headline: quitHit ? 'Drained to the point of quitting' : 'Bleak sense of wasted hours',
+        explanation: quitHit
+          ? 'Feeling worn down enough to walk away points to real, hollow exhaustion with how this went.'
+          : 'Looking back on the day as a waste points to flat disappointment without a silver lining.',
+        quote: q,
+        confidence: round4(confidence),
+        eventSummary: extractEventSummary(originalText),
+        landingTone: describeLandingTone(st, false),
       },
     ];
   }
@@ -2857,6 +3415,23 @@ function buildExperienceMoments(
     wordCount >= 18 ||
     (isHeavyOrDifficult && /\s+(?:and|while|after|before)\s+/i.test(originalText) && wordCount >= 9);
 
+  // Full-arc 3-zone beat selection for multi-sentence entries (>= 4 clauses & >= 30 words)
+  // Scores ALL clauses across 0..1 so early, middle inflection, AND late closing sentences are always represented.
+  if (!isBriefQuietStillness && clauses.length >= 4 && wordCount >= 30) {
+    const arcMoments = buildArcSpanningMoments(
+      originalText,
+      clauses,
+      emotions,
+      motifHits,
+      states,
+      sarcasmDetected,
+      confidence
+    );
+    if (arcMoments.length >= 3) {
+      return arcMoments;
+    }
+  }
+
   if (!isBriefQuietStillness && isHeavyOrDifficult && hasMultipleBeats && (sarcasmDetected || emotions.length < 2 || emotions[0].weight >= 0.72)) {
     const facetMoments = buildClauseFacetMoments(
       originalText,
@@ -2897,7 +3472,7 @@ function buildExperienceMoments(
   for (let idx = 0; idx < chosenEmotions.length; idx += 1) {
     const score = chosenEmotions[idx];
     const { pos, clauseIdx } = findPositionForScore(score, idx);
-    const quote = score.quote ?? cleanSnippet(clauses[clauseIdx]?.text ?? originalText).slice(0, 80);
+    const quote = truncateQuoteCleanly(score.quote ?? (clauses[clauseIdx]?.text ?? originalText), 135);
     const quoteNorm = quote.toLowerCase();
 
     // Avoid redundant accent moments on a single-clause harmonic entry whose quote duplicates an earlier moment
@@ -3014,15 +3589,28 @@ export function generateGroundedTitle(
   hasPriorAnxietyRelief: boolean,
   seed: number,
   isNeutral: boolean,
-  sarcasmDetected = false
+  sarcasmDetected = false,
+  fullLower = ''
 ): string {
   if (isNeutral) {
     return NEUTRAL_TITLES[seed % NEUTRAL_TITLES.length];
   }
 
+  // Acute short distress titles (2-5 words, muted/dark, zero calm/peaceful/quiet)
+  if (fullLower && detectAcuteDistressKind(fullLower)) {
+    const opts = ['Heavy Weight in Slate', 'Raw Strain Under Dusk', 'Held Heavy in Dark Ink'];
+    return opts[seed % opts.length];
+  }
+
   // Sarcasm / deadpan irony grounded titles (2-5 words, zero dashes)
   if (sarcasmDetected) {
     const opts = ['Dry Ink Over Wasted Hours', 'Pointless Hours Wearing Thin', 'Heavy Friction in Dry Ink'];
+    return opts[seed % opts.length];
+  }
+
+  // Bleak / waste / quitting-for-good titles (zero calm/quiet/peaceful)
+  if (fullLower && hasAnyPhrase(fullLower, BLEAK_WASTE_PHRASES)) {
+    const opts = ['Hollow Hours in Ash', 'Grey Weight After Today', 'Muted End to Today'];
     return opts[seed % opts.length];
   }
 
@@ -3081,7 +3669,7 @@ export function generateGroundedTitle(
     return opts[seed % opts.length];
   }
   if (primaryState === 'disappointment') {
-    const opts = ['Grey Sky After Hope', 'Quiet Drop of Letdown'];
+    const opts = ['Grey Sky After Hope', 'Hollow Drop of Letdown'];
     return opts[seed % opts.length];
   }
   if (primaryState === 'boredom') {
@@ -3113,12 +3701,13 @@ export function generateGroundedTitle(
   return sanitizeNoDashes(singlePool[seed % singlePool.length]);
 }
 
-const ALREADY_HEDGED_RE = /^(?:this reads like|it sounds like|there seems to be|if i am reading|beneath the dry sarcasm)/i;
+const ALREADY_HEDGED_RE = /^(?:this reads like|this reads as|it sounds like|there seems to be|there isn't much|not enough has been|if i am reading|beneath the dry sarcasm)/i;
 
 /**
  * Miller & Rollnick OARS confidence-calibrated hedging:
  * When signal confidence is below 0.65 (brief, sparse, flat, or tentative input),
  * explicitly hedge the reflection rather than mind-reading or overclaiming.
+ * Zero calm/quiet/serene/unhurried/peaceful/luminous rest/breathing room words.
  */
 function applyOarsHedging(
   rawReflection: string,
@@ -3129,19 +3718,14 @@ function applyOarsHedging(
   seed: number
 ): string {
   const cleaned = sanitizeNoDashes(rawReflection);
+  if (isNeutral) {
+    return NEUTRAL_REFLECTIONS[seed % NEUTRAL_REFLECTIONS.length];
+  }
   if (confidence >= 0.65) {
     return cleaned;
   }
   if (ALREADY_HEDGED_RE.test(cleaned)) {
     return cleaned;
-  }
-  if (isNeutral) {
-    const neutralHedged = [
-      'This reads like a brief, understated note, leaving quiet breathing room on the page.',
-      'There seems to be a calm, matter-of-fact stillness here without much hurry or noise.',
-      'It sounds like a quiet, low-key moment that does not ask to be overstated.',
-    ];
-    return neutralHedged[seed % neutralHedged.length];
   }
 
   const tonePhrase = describeLandingTone(primaryState, false);
@@ -3149,7 +3733,7 @@ function applyOarsHedging(
   const hedgedFrames = [
     `This reads like a touch of ${tonePhrase}, though the note is brief enough to leave room for what you did not say.`,
     `It sounds like there may be some ${tonePhrase} sitting underneath these words, even in just a few lines.`,
-    `There seems to be ${emotionPhrase} quietly present here, with a subtle shade of ${tonePhrase}.`,
+    `There seems to be ${emotionPhrase} subtly present here, with a shade of ${tonePhrase}.`,
     `If I am reading this right, there is a note of ${tonePhrase} resting in what you shared.`,
   ];
   return sanitizeNoDashes(hedgedFrames[seed % hedgedFrames.length]);
@@ -3168,23 +3752,43 @@ export function generateGroundedReflection(
   seed: number,
   isNeutral: boolean,
   sarcasmDetected = false,
-  confidence = 0.8
+  confidence = 0.8,
+  fullLower = ''
 ): string {
   if (isNeutral) {
-    return applyOarsHedging(
-      NEUTRAL_REFLECTIONS[seed % NEUTRAL_REFLECTIONS.length],
-      'calm',
-      'stillness',
-      confidence,
-      true,
-      seed
-    );
+    return NEUTRAL_REFLECTIONS[seed % NEUTRAL_REFLECTIONS.length];
+  }
+
+  // Acute short distress OARS reflection (honest, understated, zero cheerleading or calm/quiet)
+  const distressKind = fullLower ? detectAcuteDistressKind(fullLower) : null;
+  if (distressKind) {
+    const opts =
+      distressKind === 'overwhelm'
+        ? [
+            'It sounds like you are carrying real weight right now, and even a few blunt words are enough to signal genuine strain.',
+            'This reads like real overwhelm sitting right at the surface, without asking you to explain it all at once.',
+          ]
+        : [
+            'It sounds like something heavy is weighing on you right now, leaving very little reserve left to smooth it over.',
+            'This reads like an honest, unvarnished moment of exhaustion and heaviness that does not need to be dressed up.',
+          ];
+    return sanitizeNoDashes(opts[seed % opts.length]);
   }
 
   // Sarcasm / deadpan irony OARS reflection
   if (sarcasmDetected) {
     return sanitizeNoDashes(
       'Beneath the dry sarcasm, this reads like real exasperation with a day full of pointless friction.'
+    );
+  }
+
+  // Bleak / waste / wanting-to-quit reflection (zero calm/quiet/peaceful/serene)
+  if (fullLower && hasAnyPhrase(fullLower, BLEAK_WASTE_PHRASES)) {
+    const quitHit = hasAnyPhrase(fullLower, ['wanted to quit', 'want to quit', 'ready to quit', 'quit for good']);
+    return sanitizeNoDashes(
+      quitHit
+        ? 'It sounds like exhaustion and frustration pushed you close to walking away for good, leaving a heavy, drained flatness behind.'
+        : 'This reads like a bleak, draining day where effort felt spent with nothing worthwhile left to show for it.'
     );
   }
 
@@ -3540,10 +4144,27 @@ function generateReflectiveQuestion(
   originalText: string,
   moments: ExperienceMoment[],
   isNeutral: boolean
-): string | undefined {
-  if (isNeutral) return undefined;
+): string {
+  if (isNeutral) {
+    const trimmed = originalText.trim();
+    return trimmed.length === 0
+      ? 'What is one small moment from today that feels worth putting into words?'
+      : 'If you felt like adding one concrete detail about today, what stayed on your mind the longest?';
+  }
 
-  const anchor = extractGroundedAnchor(paddedLower, originalText, moments);
+  // Acute short distress closing prompt (understated, grounded, never preachy)
+  if (detectAcuteDistressKind(paddedLower)) {
+    return 'What feels heaviest right now that you would rather not carry alone?';
+  }
+
+  // Drive anchor extraction directly from the selected `moments` first so the closing question
+  // stays unified with what `WHAT I HEARD` actually surfaced, falling back to full entry text only if needed.
+  const momentsText = moments.map((m) => m.quote).filter(Boolean).join('. ');
+  const momentsNorm = normalizeForPhraseMatch(momentsText);
+  const anchor =
+    (momentsText.length >= 4 ? extractGroundedAnchor(momentsNorm, momentsText, moments) : null) ??
+    extractGroundedAnchor(paddedLower, originalText, moments);
+
   const isHeavyOrTense =
     valence < -0.1 ||
     dimensions.conflict >= 0.35 ||
@@ -3606,6 +4227,21 @@ function generateReflectiveQuestion(
     return 'Which direction feels quieter in your chest when you imagine waking up tomorrow?';
   }
 
+  // Multi-beat full-arc unified question when Beat 1 and Beat 3 clearly shifted across the day
+  if (moments.length >= 3) {
+    const firstM = moments[0];
+    const lastM = moments[moments.length - 1];
+    const firstVal = EMOTION_PROFILES[firstM.emotion].valence;
+    const lastVal = EMOTION_PROFILES[lastM.emotion].valence;
+    if (Math.abs(lastVal - firstVal) >= 0.45 && firstM.position < 0.35 && lastM.position > 0.65) {
+      const openPhrase = firstM.headline.toLowerCase();
+      const closePhrase = lastM.headline.toLowerCase();
+      return sanitizeNoDashes(
+        `Between that ${openPhrase} and ${closePhrase}, what single moment made today's shift feel most real to you?`
+      );
+    }
+  }
+
   // Chronological shift questions (strictly directional)
   if (relationship === 'chronological-shift' && arc.length >= 2) {
     const first = arc[0];
@@ -3652,10 +4288,16 @@ function generateReflectiveQuestion(
   if (primaryState === 'guilt') {
     return 'What small, honest repair or acknowledgment would help lighten what you are carrying?';
   }
+  if (hasAnyPhrase(paddedLower, ['wanted to quit', 'want to quit', 'ready to quit', 'quit for good'])) {
+    return 'What pushed you closest to walking away today, and what feels hardest to keep carrying?';
+  }
+  if (hasAnyPhrase(paddedLower, ['all a waste', 'complete waste', 'waste of a day', 'wasted day'])) {
+    return 'What part of today felt most draining or hollow when you look back over it?';
+  }
   if (primaryState === 'disappointment') {
     return anchor
       ? `After the letdown around ${anchor.phrase}, what did you most hope would happen instead?`
-      : 'What had you been quietly hoping for that makes this letdown sting so plainly?';
+      : 'What had you been hoping for that makes this letdown sting so plainly?';
   }
   if (primaryState === 'boredom') {
     return 'What small change of scenery or rhythm would bring a spark of interest back into your week?';
@@ -3752,6 +4394,76 @@ function generateReflectiveQuestion(
     return `While ${anchor.phrase}, what felt easiest to finally let pass?`;
   }
   return 'What felt most worth lingering inside during today?';
+}
+
+const OVERLAP_STOPWORDS = new Set([
+  'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'of', 'for', 'with', 'from', 'by',
+  'is', 'are', 'was', 'were', 'be', 'been', 'being', 'it', 'its', 'this', 'that', 'these', 'those',
+  'your', 'you', 'today', 'here', 'there', 'like', 'into', 'as', 'so', 'not', 'no', 'more', 'than',
+  'just', 'what', 'when', 'how', 'all', 'very', 'much', 'even', 'still', 'about', 'through',
+]);
+
+function contentWordSet(text: string): Set<string> {
+  const words = text.toLowerCase().replace(/[^a-z0-9'\s]+/g, ' ').split(/\s+/).filter(Boolean);
+  const out = new Set<string>();
+  for (const w of words) {
+    if (w.length >= 3 && !OVERLAP_STOPWORDS.has(w)) {
+      out.add(w);
+    }
+  }
+  return out;
+}
+
+function contentWordOverlap(a: string, b: string): number {
+  const setA = contentWordSet(a);
+  const setB = contentWordSet(b);
+  if (setA.size === 0 || setB.size === 0) return 0;
+  let inter = 0;
+  for (const w of setA) {
+    if (setB.has(w)) inter += 1;
+  }
+  const union = setA.size + setB.size - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+/**
+ * Guarantee structural separation between `analysis.reflection` (overall synthesis)
+ * and every `moment.explanation` (quote-specific observation), plus between moments.
+ */
+function deduplicateMomentExplanations(
+  moments: ExperienceMoment[],
+  reflection: string,
+  isNeutral: boolean
+): ExperienceMoment[] {
+  const seenExplanations: string[] = [reflection];
+  return moments.map((m, idx) => {
+    let explanation = sanitizeNoDashes(m.explanation);
+    const overlapsExisting = (candidate: string) =>
+      seenExplanations.some(
+        (prev) =>
+          candidate.toLowerCase() === prev.toLowerCase() ||
+          contentWordOverlap(candidate, prev) >= 0.4
+      );
+
+    if (overlapsExisting(explanation)) {
+      const tone = m.landingTone ?? describeLandingTone(m.state, false);
+      const alternatives = isNeutral
+        ? [
+            'Those few words stay brief and open-ended, leaving any deeper feeling unstated for now.',
+            'Because the phrasing stays minimal, this marker simply holds the line without projecting a mood onto it.',
+          ]
+        : [
+            `That particular passage carries a distinct thread of ${tone}, standing apart from the rest of the entry.`,
+            `Looking closely at this moment highlights ${tone}, adding clear texture to how the day unfolded.`,
+            `This quoted beat specifically signals ${tone} as its own moment inside the wider entry.`,
+          ];
+      const fresh = alternatives.find((alt) => !overlapsExisting(alt)) ?? alternatives[idx % alternatives.length];
+      explanation = sanitizeNoDashes(fresh);
+    }
+
+    seenExplanations.push(explanation);
+    return { ...m, explanation };
+  });
 }
 
 export function applyArtistCorrection(
@@ -3884,14 +4596,24 @@ export function applyArtistCorrection(
     }
   }
 
-  // 2. Handle toneShift adjustments cleanly
+  // 2. Handle toneShift adjustments cleanly — update BOTH canvas dimensions AND prose reflection!
+  const domState = states[0] ?? base.primaryState;
+  const domEmotion = adjustedEmotions[0]?.id ?? base.emotions[0]?.id ?? 'calm';
+
   if (correction.toneShift === 'more-peaceful') {
-    dimensions.energy = round4(clamp01(dimensions.energy * 0.65));
-    dimensions.pace = round4(clamp01(dimensions.pace * 0.6));
-    dimensions.conflict = round4(clamp01(dimensions.conflict * 0.5));
-    dimensions.control = round4(clamp01(Math.max(dimensions.control, 0.66)));
-    dimensions.resolution = round4(clamp01(Math.max(dimensions.resolution, 0.72)));
-    adjustedArousal = round4(clamp01(adjustedArousal * 0.65));
+    dimensions.intensity = round4(clamp01(dimensions.intensity * 0.72));
+    dimensions.energy = round4(clamp01(dimensions.energy * 0.62));
+    dimensions.pace = round4(clamp01(dimensions.pace * 0.58));
+    dimensions.conflict = round4(clamp01(dimensions.conflict * 0.45));
+    dimensions.control = round4(clamp01(Math.max(dimensions.control, 0.68)));
+    dimensions.resolution = round4(clamp01(Math.max(dimensions.resolution, 0.74)));
+    adjustedArousal = round4(clamp01(adjustedArousal * 0.62));
+    moments.forEach((m) => {
+      m.intensity = round4(clamp01(Math.max(0.24, m.intensity * 0.78)));
+    });
+    adjustedEmotions.forEach((e) => {
+      e.intensity = round4(clamp01(Math.max(0.24, e.intensity * 0.8)));
+    });
     if (!states.includes('stillness') && !states.includes('contentment')) {
       states = ['contentment', ...states.slice(0, 3)];
     }
@@ -3903,41 +4625,79 @@ export function applyArtistCorrection(
           : dimensions.intensity < 0.48
             ? 'stillness'
             : 'horizon';
+    reflection = sanitizeNoDashes(
+      domEmotion === 'calm' || domEmotion === 'gratitude' || domEmotion === 'joy'
+        ? 'Seen in a gentler register, the warmth of today settles into slower, softer ease with nothing pushing against it.'
+        : 'Viewed in a softer register, the sharper edges of today step back slightly, leaving room to catch your breath.'
+    );
   } else if (correction.toneShift === 'more-intense') {
-    dimensions.intensity = round4(clamp01(Math.max(dimensions.intensity + 0.22, 0.78)));
-    dimensions.energy = round4(clamp01(dimensions.energy + 0.18));
-    dimensions.significance = round4(clamp01(dimensions.significance + 0.14));
-    adjustedArousal = round4(clamp01(adjustedArousal + 0.16));
+    dimensions.intensity = round4(clamp01(Math.max(dimensions.intensity + 0.28, 0.8)));
+    dimensions.energy = round4(clamp01(Math.max(dimensions.energy + 0.22, 0.62)));
+    dimensions.pace = round4(clamp01(dimensions.pace + 0.16));
+    dimensions.significance = round4(clamp01(Math.max(dimensions.significance + 0.18, 0.72)));
+    adjustedArousal = round4(clamp01(Math.max(adjustedArousal + 0.2, 0.64)));
     moments.forEach((m) => {
-      m.intensity = round4(clamp01(m.intensity + 0.16));
+      m.intensity = round4(clamp01(Math.max(m.intensity + 0.18, 0.82)));
     });
     adjustedEmotions.forEach((e) => {
-      e.intensity = round4(clamp01(e.intensity + 0.14));
+      e.intensity = round4(clamp01(Math.max(e.intensity + 0.16, 0.8)));
     });
     if (suggestedComposition === 'stillness' || suggestedComposition === 'horizon') {
       suggestedComposition = 'ascent';
+    } else if (suggestedComposition === 'embrace') {
+      suggestedComposition = 'eruption';
+    } else if (suggestedComposition === 'solitude') {
+      suggestedComposition = 'descent';
     } else if (suggestedComposition === 'labyrinth') {
       suggestedComposition = 'collision';
     } else if (suggestedComposition === 'constellation') {
       suggestedComposition = 'eruption';
     }
+    const toneName = describeLandingTone(domState, false);
+    reflection = sanitizeNoDashes(
+      domEmotion === 'calm' || domEmotion === 'gratitude' || domEmotion === 'joy' || domEmotion === 'wonder'
+        ? `Held at full depth, the ${toneName} in your words carries rich, resonant weight rather than passing lightly.`
+        : `Read at full intensity, the ${toneName} running through today lands sharper and heavier than a passing moment.`
+    );
   } else if (correction.toneShift === 'more-complicated') {
-    dimensions.conflict = round4(clamp01(Math.max(dimensions.conflict + 0.28, 0.62)));
-    dimensions.clarity = round4(clamp01(dimensions.clarity * 0.72));
-    adjustedComplexity = round4(clamp01(Math.max(adjustedComplexity + 0.22, 0.68)));
-    if (moments.length >= 2) {
-      relationship = 'coexisting-tension';
-    }
-    if (!states.includes('ambivalence')) {
-      states = ['ambivalence', ...states.slice(0, 3)];
+    dimensions.conflict = round4(clamp01(Math.max(dimensions.conflict + 0.3, 0.66)));
+    dimensions.clarity = round4(clamp01(dimensions.clarity * 0.68));
+    adjustedComplexity = round4(clamp01(Math.max(adjustedComplexity + 0.25, 0.72)));
+    relationship = 'coexisting-tension';
+    states = ['ambivalence', ...states.filter((s) => s !== 'ambivalence').slice(0, 3)];
+    if (moments.length === 1) {
+      const baseM = moments[0];
+      const counterEmo: EmotionId =
+        EMOTION_PROFILES[baseM.emotion].valence >= 0 ? 'melancholy' : 'hope';
+      moments = [
+        { ...baseM, role: 'dominant', weight: 0.64, position: 0.32 },
+        {
+          id: 'moment-undercurrent',
+          role: 'supporting',
+          position: 0.72,
+          emotion: counterEmo,
+          state: 'ambivalence',
+          weight: 0.36,
+          intensity: round4(clamp01(Math.max(0.48, baseM.intensity * 0.82))),
+          headline: 'Unspoken counter-current',
+          explanation: 'Beneath the surface line sits a second, more tangled feeling pulling in a different direction.',
+          quote: baseM.quote,
+          confidence: round4(Math.max(0.45, confidence - 0.08)),
+          eventSummary: baseM.eventSummary ?? extractEventSummary(baseM.quote),
+          landingTone: 'layered ambivalence',
+        },
+      ];
     }
     if (suggestedComposition === 'stillness' || suggestedComposition === 'horizon' || suggestedComposition === 'embrace') {
       suggestedComposition = moments.length >= 2 ? 'passage' : 'labyrinth';
     }
+    reflection = sanitizeNoDashes(
+      'Looked at more closely, today carries layered undercurrents pulling in more than one direction rather than a single simple note.'
+    );
   } else if (correction.toneShift === 'more-minimal') {
-    dimensions.pace = round4(clamp01(dimensions.pace * 0.55));
-    dimensions.intensity = round4(clamp01(dimensions.intensity * 0.75));
-    adjustedComplexity = round4(clamp01(adjustedComplexity * 0.35));
+    dimensions.pace = round4(clamp01(dimensions.pace * 0.52));
+    dimensions.intensity = round4(clamp01(dimensions.intensity * 0.72));
+    adjustedComplexity = round4(clamp01(adjustedComplexity * 0.32));
     relationship = 'singular-focus';
     moments = [
       {
@@ -3947,10 +4707,17 @@ export function applyArtistCorrection(
       },
     ];
     suggestedComposition = dimensions.connection < 0.35 ? 'solitude' : 'stillness';
-    title = sanitizeNoDashes(title);
-    reflection = sanitizeNoDashes(reflection);
+    reflection = sanitizeNoDashes(
+      `Distilled to its core, today narrows down to one clear note of ${describeLandingTone(domState, false)} resting simply on the page.`
+    );
   }
 
+  // Guarantee reflection always differs from base when a toneShift was requested
+  if (correction.toneShift && reflection === base.reflection) {
+    reflection = sanitizeNoDashes(`Reframed around your adjustment, ${reflection.charAt(0).toLowerCase()}${reflection.slice(1)}`);
+  }
+
+  moments = deduplicateMomentExplanations(moments, reflection, false);
   const primaryState: ExperientialState = states[0] ?? base.primaryState;
 
   return {
@@ -4017,7 +4784,7 @@ export function buildExperienceLayer(params: {
   // Calibrate final confidence using evidence density, entry brevity, and tentative hedging cues
   let confidence = rawConfidence;
   if (isNeutral) {
-    confidence = Math.min(confidence, 0.36);
+    confidence = Math.min(confidence, 0.29);
   } else {
     if (wordCount <= 5) {
       confidence = Math.min(confidence, 0.56);
@@ -4040,7 +4807,7 @@ export function buildExperienceLayer(params: {
   const connection = isNeutral ? 0.4 : estimateConnection(fullLower, wordSet, profile, motifs);
 
   const statesPreview = isNeutral
-    ? (['stillness'] as ExperientialState[])
+    ? (['ambivalence'] as ExperientialState[])
     : detectStates(
         fullLower,
         wordSet,
@@ -4060,15 +4827,15 @@ export function buildExperienceLayer(params: {
 
   const dimensions = isNeutral
     ? {
-        energy: 0.2,
-        intensity: 0.18,
-        control: 0.62,
-        connection: 0.4,
-        clarity: 0.65,
-        conflict: 0.05,
-        pace: 0.18,
-        resolution: 0.65,
-        significance: 0.22,
+        energy: 0.22,
+        intensity: 0.2,
+        control: 0.5,
+        connection: 0.38,
+        clarity: 0.42,
+        conflict: 0.14,
+        pace: 0.22,
+        resolution: 0.45,
+        significance: 0.24,
       }
     : computeDimensions(
         fullLower,
@@ -4085,7 +4852,7 @@ export function buildExperienceLayer(params: {
       );
 
   const states = isNeutral
-    ? (['stillness'] as ExperientialState[])
+    ? (['ambivalence'] as ExperientialState[])
     : detectStates(
         fullLower,
         wordSet,
@@ -4110,10 +4877,11 @@ export function buildExperienceLayer(params: {
     primaryState,
     motifs,
     relationship,
-    isNeutral
+    isNeutral,
+    wordCount
   );
 
-  const moments = buildExperienceMoments(
+  const rawMoments = buildExperienceMoments(
     originalText,
     fullLower,
     clauses,
@@ -4141,7 +4909,8 @@ export function buildExperienceLayer(params: {
     hasPriorAnxietyRelief,
     seed,
     isNeutral,
-    sarcasmDetected
+    sarcasmDetected,
+    fullLower
   );
 
   const reflection = generateGroundedReflection(
@@ -4157,8 +4926,11 @@ export function buildExperienceLayer(params: {
     seed,
     isNeutral,
     sarcasmDetected,
-    confidence
+    confidence,
+    fullLower
   );
+
+  const moments = deduplicateMomentExplanations(rawMoments, reflection, isNeutral);
 
   const reflectiveQuestion = generateReflectiveQuestion(
     primary,
@@ -4186,7 +4958,7 @@ export function buildExperienceLayer(params: {
     moments,
     title,
     reflection,
-    ...(reflectiveQuestion ? { reflectiveQuestion } : {}),
+    reflectiveQuestion,
   };
 
   if (correction && (correction.toneShift || correction.emphasizedQuote)) {

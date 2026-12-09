@@ -22,11 +22,15 @@ import {
 } from '../painter/index';
 import { renderMonthCalendar } from './calendar';
 import {
+  clearDraft,
   exportEntriesBackupJson,
   importEntriesBackupJson,
+  loadDraft,
   loadEntries,
   removeJournalEntry,
+  saveDraft,
   saveJournalEntry,
+  updateEntryTextureSeed,
   updateEntryTitle,
   type JournalEntry,
 } from './storage';
@@ -291,23 +295,42 @@ function joinTranscript(base: string, finalBuf: string, interim: string): string
   return parts.join(' ');
 }
 
+const PROTECTED_PERIOD = '\uE000';
+
+function protectNonTerminalPeriods(text: string): string {
+  return text
+    .replace(/\b([ap])\.(m)\./gi, `$1${PROTECTED_PERIOD}$2${PROTECTED_PERIOD}`)
+    .replace(/\b([a-z])\.([a-z])\./gi, `$1${PROTECTED_PERIOD}$2${PROTECTED_PERIOD}`)
+    .replace(
+      /\b(Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|approx|dept|est|fig|inc|ltd|no|vol)\./gi,
+      `$1${PROTECTED_PERIOD}`,
+    )
+    .replace(/(\d)\.(\d)/g, `$1${PROTECTED_PERIOD}$2`);
+}
+
+function restoreProtectedPeriods(text: string): string {
+  return text.replaceAll(PROTECTED_PERIOD, '.');
+}
+
 function extractUserSentences(text: string): string[] {
-  const cleaned = text.replace(/\s+/g, ' ').trim();
+  const cleaned = text.replace(/\r\n/g, '\n').trim();
   if (!cleaned) {
     return [];
   }
-  const sentences = cleaned
+  const protectedText = protectNonTerminalPeriods(cleaned);
+  const sentences = protectedText
     .split(/(?<=[.!?])\s+|\n+/)
-    .map((part) => part.trim())
+    .map((part) => restoreProtectedPeriods(part).replace(/\s+/g, ' ').trim())
     .filter((part) => part.length > 0);
   if (sentences.length > 1) {
-    return sentences;
+    return sentences.slice(0, 24);
   }
-  const clauses = cleaned
+  const single = sentences[0] ?? cleaned.replace(/\s+/g, ' ').trim();
+  const clauses = single
     .split(/;\s+|,\s+(?=(?:and|but|though|although|yet|so|while|then)\b)/i)
     .map((part) => part.trim())
     .filter((part) => part.length >= 8);
-  return clauses.length > 1 ? clauses : sentences;
+  return (clauses.length > 1 ? clauses : [single]).slice(0, 24);
 }
 
 function formatSnippetPreview(text: string, maxChars = 92): string {
@@ -849,6 +872,46 @@ export function mountJournalApp(root: HTMLElement): () => void {
   anotherButton.textContent = 'write another day';
   secondaryActions.appendChild(anotherButton);
 
+  // Lightweight inline confirmation bar before discarding an unkept painting
+  const discardConfirm = document.createElement('div');
+  discardConfirm.className = 'discard-confirm';
+  discardConfirm.id = 'discard-confirm';
+  discardConfirm.setAttribute('role', 'alertdialog');
+  discardConfirm.setAttribute('aria-labelledby', 'discard-confirm-text');
+  discardConfirm.hidden = true;
+  exhibitFooter.appendChild(discardConfirm);
+
+  const discardConfirmText = document.createElement('span');
+  discardConfirmText.className = 'discard-confirm-text';
+  discardConfirmText.id = 'discard-confirm-text';
+  discardConfirmText.textContent = 'Discard this unkept painting?';
+  discardConfirm.appendChild(discardConfirmText);
+
+  const discardConfirmActions = document.createElement('div');
+  discardConfirmActions.className = 'discard-confirm-actions';
+  discardConfirm.appendChild(discardConfirmActions);
+
+  const discardKeepButton = document.createElement('button');
+  discardKeepButton.type = 'button';
+  discardKeepButton.id = 'discard-keep-button';
+  discardKeepButton.className = 'quiet-action discard-keep-btn';
+  discardKeepButton.textContent = 'Keep it first';
+  discardConfirmActions.appendChild(discardKeepButton);
+
+  const discardProceedButton = document.createElement('button');
+  discardProceedButton.type = 'button';
+  discardProceedButton.id = 'discard-confirm-button';
+  discardProceedButton.className = 'quiet-action discard-proceed-btn';
+  discardProceedButton.textContent = 'Discard';
+  discardConfirmActions.appendChild(discardProceedButton);
+
+  const discardCancelButton = document.createElement('button');
+  discardCancelButton.type = 'button';
+  discardCancelButton.id = 'discard-cancel-button';
+  discardCancelButton.className = 'quiet-action';
+  discardCancelButton.textContent = 'Cancel';
+  discardConfirmActions.appendChild(discardCancelButton);
+
   // Past Days archive below the fold: Gallery + Month calendar + Privacy/JSON backup
   const gallerySection = document.createElement('section');
   gallerySection.className = 'gallery-section';
@@ -1002,7 +1065,71 @@ export function mountJournalApp(root: HTMLElement): () => void {
 
   let exampleCursor = 0;
   let announceTimer: number | null = null;
+  let draftSaveTimer: number | null = null;
   let lastCanvasWidth = 0;
+
+  interface JournalHistoryState {
+    journalView: 'write' | 'painted';
+    hasPainting?: boolean;
+  }
+
+  const getCurrentHistoryView = (): JournalHistoryState | null => {
+    const raw = window.history.state as Partial<JournalHistoryState> | null;
+    if (raw && (raw.journalView === 'write' || raw.journalView === 'painted')) {
+      return { journalView: raw.journalView, hasPainting: Boolean(raw.hasPainting) };
+    }
+    return null;
+  };
+
+  const pushHistoryView = (view: 'write' | 'painted', hasPainting: boolean): void => {
+    try {
+      const current = getCurrentHistoryView();
+      if (current && current.journalView === view && Boolean(current.hasPainting) === hasPainting) {
+        return;
+      }
+      window.history.pushState({ journalView: view, hasPainting } satisfies JournalHistoryState, '');
+    } catch {
+      // Ignore history restrictions in sandboxed environments.
+    }
+  };
+
+  const replaceHistoryView = (view: 'write' | 'painted', hasPainting: boolean): void => {
+    try {
+      window.history.replaceState({ journalView: view, hasPainting } satisfies JournalHistoryState, '');
+    } catch {
+      // Ignore history restrictions in sandboxed environments.
+    }
+  };
+
+  const flushDraftSave = (): void => {
+    if (draftSaveTimer !== null) {
+      window.clearTimeout(draftSaveTimer);
+      draftSaveTimer = null;
+    }
+    if (textarea.value.trim().length > 0) {
+      saveDraft(textarea.value);
+    } else {
+      clearDraft();
+    }
+  };
+
+  const scheduleDraftSave = (): void => {
+    if (draftSaveTimer !== null) {
+      window.clearTimeout(draftSaveTimer);
+    }
+    draftSaveTimer = window.setTimeout(() => {
+      draftSaveTimer = null;
+      if (textarea.value.trim().length > 0) {
+        saveDraft(textarea.value);
+      } else {
+        clearDraft();
+      }
+    }, 120);
+  };
+
+  const hideDiscardConfirm = (): void => {
+    discardConfirm.hidden = true;
+  };
 
   let voiceBaseText = '';
   let voiceFinalBuffer = '';
@@ -1637,9 +1764,11 @@ export function mountJournalApp(root: HTMLElement): () => void {
       kept: boolean;
       revealPlacardAnimation?: boolean;
       collapseEditor?: boolean;
+      pushHistory?: boolean;
     },
   ): void => {
     cancelHoverClearTimer();
+    hideDiscardConfirm();
     if (currentPaintHandle) {
       currentPaintHandle.cancel();
       currentPaintHandle = null;
@@ -1659,6 +1788,10 @@ export function mountJournalApp(root: HTMLElement): () => void {
     }
     syncImmersiveLayout();
     setAmbientForAnalysis(analysis);
+
+    if (options.pushHistory !== false) {
+      pushHistoryView('painted', true);
+    }
 
     const feelingSummary = formatPrimaryFeelingLabel(analysis).toLowerCase();
     canvas.setAttribute(
@@ -1751,6 +1884,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
       kept: false,
       revealPlacardAnimation: false,
       collapseEditor: true,
+      pushHistory: false,
     });
     renderArchive();
   };
@@ -1780,6 +1914,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
   };
 
   const openSavedEntry = (entry: JournalEntry): void => {
+    clearDraft();
     textarea.value = entry.text;
     textarea.removeAttribute('aria-invalid');
     setFormHint(null);
@@ -1795,6 +1930,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
       kept: true,
       revealPlacardAnimation: true,
       collapseEditor: true,
+      pushHistory: true,
     });
 
     renderArchive();
@@ -2183,19 +2319,104 @@ export function mountJournalApp(root: HTMLElement): () => void {
   desktopClearPinButton.addEventListener('click', () => clearSpotlight(true));
 
   const onDocumentKeydown = (event: KeyboardEvent): void => {
-    if (event.key === 'Escape' && !isEditingTitle && pinnedRegionId !== null) {
-      clearSpotlight(true);
+    if (event.key === 'Escape' && !isEditingTitle) {
+      if (!discardConfirm.hidden) {
+        hideDiscardConfirm();
+        anotherButton.focus();
+      } else if (pinnedRegionId !== null) {
+        clearSpotlight(true);
+      }
     }
   };
   document.addEventListener('keydown', onDocumentKeydown);
 
+  // Browser Back / Forward navigation between write view and painted view
+  const onPopState = (event: PopStateEvent): void => {
+    const state = event.state as Partial<JournalHistoryState> | null;
+    const targetView = state?.journalView === 'painted' ? 'painted' : 'write';
+
+    if (targetView === 'painted' && currentAnalysis) {
+      hideDiscardConfirm();
+      isImmersive = true;
+      isEditorExpanded = false;
+      syncImmersiveLayout();
+      placard.hidden = false;
+      exhibitFooter.hidden = false;
+      setAmbientForAnalysis(currentAnalysis);
+
+      lastCanvasWidth = canvas.getBoundingClientRect().width || 620;
+      currentPaintHandle = paintEmotion(canvas, currentAnalysis, {
+        compositionSeed: currentAnalysis.seed,
+        textureSeedOffset: currentTextureSeedOffset,
+        animate: false,
+      });
+      currentRegions = currentPaintHandle.getRegions();
+      lastRenderedSpotlightId = null;
+      updatePlacard(currentAnalysis, currentRegions, currentTextureSeedOffset, false);
+      syncRegionSpotlightUi();
+      return;
+    }
+
+    // Return to writing view without leaving the app or losing typed words
+    cancelHoverClearTimer();
+    hideDiscardConfirm();
+    if (currentPaintHandle) {
+      currentPaintHandle.cancel();
+      currentPaintHandle = null;
+    }
+    setPaintingBusy(false);
+
+    if (state?.hasPainting && currentAnalysis) {
+      isImmersive = true;
+      isEditorExpanded = true;
+      syncImmersiveLayout();
+      textarea.focus();
+      return;
+    }
+
+    isImmersive = false;
+    isEditorExpanded = true;
+    syncImmersiveLayout();
+    placard.hidden = true;
+    exhibitFooter.hidden = true;
+    canvasPinsLayer.hidden = true;
+    canvasStatusRow.hidden = true;
+    mobileGuide.hidden = true;
+    mobileGuideCard.hidden = true;
+    setAmbientForAnalysis(null);
+    lastCanvasWidth = canvas.getBoundingClientRect().width || 680;
+    renderEmptyPaper(canvas, 17);
+  };
+  window.addEventListener('popstate', onPopState);
+
+  const onBeforeUnload = (event: BeforeUnloadEvent): void => {
+    flushDraftSave();
+    // Only warn when an unkept painting would be lost (allow normal draft reloads cleanly)
+    if (currentAnalysis !== null && !isKept) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+  };
+  window.addEventListener('beforeunload', onBeforeUnload);
+
+  const onVisibilityChange = (): void => {
+    if (document.visibilityState === 'hidden') {
+      flushDraftSave();
+    }
+  };
+  document.addEventListener('visibilitychange', onVisibilityChange);
+
   // Edit your words toggle
   editWordsButton.addEventListener('click', () => {
+    hideDiscardConfirm();
     isEditorExpanded = !isEditorExpanded;
     syncImmersiveLayout();
     if (isEditorExpanded) {
+      pushHistoryView('write', true);
       textarea.focus();
       textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    } else {
+      replaceHistoryView('painted', true);
     }
   });
 
@@ -2259,6 +2480,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
         }
         textarea.value = joinTranscript(voiceBaseText, voiceFinalBuffer, interimText);
         textarea.removeAttribute('aria-invalid');
+        scheduleDraftSave();
       },
       onError: (message) => {
         setFormHint(message);
@@ -2289,6 +2511,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
     setFormHint(null);
 
     const sameAsCurrent = currentAnalysis !== null && trimmed === currentText;
+    const preserveKept = sameAsCurrent && isKept && activeEntryId !== null;
     if (!sameAsCurrent) {
       activeEntryId = null;
       currentCustomTitle = undefined;
@@ -2304,16 +2527,21 @@ export function mountJournalApp(root: HTMLElement): () => void {
         : analyzeJournal(trimmed, currentCorrection);
     const nextTextureOffset = sameAsCurrent ? currentTextureSeedOffset + 1 : 0;
 
+    if (preserveKept && activeEntryId) {
+      entries = updateEntryTextureSeed(activeEntryId, nextTextureOffset);
+    }
+
     paintOnMainCanvas(trimmed, analysis, nextTextureOffset, {
       animate: true,
-      kept: false,
+      kept: preserveKept,
       revealPlacardAnimation: !sameAsCurrent,
       collapseEditor: true,
+      pushHistory: true,
     });
     renderArchive();
   });
 
-  // Clear inline validation state as soon as the user types
+  // Clear inline validation state and autosave draft as the user types
   textarea.addEventListener('input', () => {
     if (textarea.getAttribute('aria-invalid') === 'true' && textarea.value.trim().length > 0) {
       textarea.removeAttribute('aria-invalid');
@@ -2323,6 +2551,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
       voiceBaseText = textarea.value;
       voiceFinalBuffer = '';
     }
+    scheduleDraftSave();
   });
 
   // IME-safe Cmd/Ctrl + Enter shortcut to paint
@@ -2373,11 +2602,12 @@ export function mountJournalApp(root: HTMLElement): () => void {
   });
 
   // Keep this day -> persist to localStorage Past Days archive
-  keepButton.addEventListener('click', () => {
+  const keepCurrentDay = (): void => {
     if (!currentAnalysis || !currentText) {
       return;
     }
 
+    hideDiscardConfirm();
     const result = saveJournalEntry(currentText, currentAnalysis, {
       textureSeedOffset: currentTextureSeedOffset,
       customTitle: currentCustomTitle,
@@ -2388,6 +2618,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
     activeEntryId = result.entry.id;
     currentEntryDateIso = result.entry.createdAt;
     isKept = true;
+    clearDraft();
 
     const savedDate = new Date(result.entry.createdAt);
     if (!Number.isNaN(savedDate.getTime())) {
@@ -2398,7 +2629,9 @@ export function mountJournalApp(root: HTMLElement): () => void {
     updateKeepButtonUi();
     renderArchive();
     announce(`Kept ${getDisplayTitle()} in your journal.`);
-  });
+  };
+
+  keepButton.addEventListener('click', keepCurrentDay);
 
   // Download artwork PNG (pure canvas only; never includes HTML pins)
   downloadButton.addEventListener('click', () => {
@@ -2457,12 +2690,13 @@ export function mountJournalApp(root: HTMLElement): () => void {
       kept: isKept,
       revealPlacardAnimation: false,
       collapseEditor: true,
+      pushHistory: false,
     });
   });
 
-  // Write another day -> return to clean writing view
-  anotherButton.addEventListener('click', () => {
+  const resetWorkspaceForNewDay = (): void => {
     cancelHoverClearTimer();
+    hideDiscardConfirm();
     if (currentPaintHandle) {
       currentPaintHandle.cancel();
       currentPaintHandle = null;
@@ -2474,6 +2708,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
       finishEditingTitle(false, false);
     }
 
+    clearDraft();
     textarea.value = '';
     textarea.removeAttribute('aria-invalid');
     setFormHint(null);
@@ -2498,6 +2733,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
     setAmbientForAnalysis(null);
     drawBlankPaper();
     renderArchive();
+    pushHistoryView('write', false);
 
     window.scrollTo({
       top: 0,
@@ -2505,6 +2741,30 @@ export function mountJournalApp(root: HTMLElement): () => void {
     });
     textarea.focus();
     announce('Cleared workspace for a new day.');
+  };
+
+  // Write another day -> confirm before discarding an unkept painting
+  anotherButton.addEventListener('click', () => {
+    if (currentAnalysis !== null && !isKept) {
+      discardConfirm.hidden = false;
+      discardKeepButton.focus();
+      announce('Discard this unkept painting? Choose Keep it first, Discard, or Cancel.');
+      return;
+    }
+    resetWorkspaceForNewDay();
+  });
+
+  discardKeepButton.addEventListener('click', () => {
+    keepCurrentDay();
+  });
+
+  discardProceedButton.addEventListener('click', () => {
+    resetWorkspaceForNewDay();
+  });
+
+  discardCancelButton.addEventListener('click', () => {
+    hideDiscardConfirm();
+    anotherButton.focus();
   });
 
   // JSON backup export & import
@@ -2555,7 +2815,12 @@ export function mountJournalApp(root: HTMLElement): () => void {
       });
   });
 
-  // Initial render: blank cotton paper + archive
+  // Initial render: restore saved draft, blank cotton paper + archive, initialize history state
+  const restoredDraft = loadDraft();
+  if (restoredDraft) {
+    textarea.value = restoredDraft;
+  }
+  replaceHistoryView('write', false);
   syncImmersiveLayout();
   drawBlankPaper();
   renderArchive();
@@ -2597,6 +2862,9 @@ export function mountJournalApp(root: HTMLElement): () => void {
 
   return () => {
     cancelHoverClearTimer();
+    if (draftSaveTimer !== null) {
+      window.clearTimeout(draftSaveTimer);
+    }
     if (currentPaintHandle) {
       currentPaintHandle.cancel();
     }
@@ -2607,6 +2875,9 @@ export function mountJournalApp(root: HTMLElement): () => void {
       window.clearTimeout(resizeTimer);
     }
     document.removeEventListener('keydown', onDocumentKeydown);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.removeEventListener('popstate', onPopState);
+    window.removeEventListener('beforeunload', onBeforeUnload);
     resizeObserver?.disconnect();
     voiceController?.destroy();
   };

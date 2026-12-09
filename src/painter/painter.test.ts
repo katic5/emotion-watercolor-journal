@@ -113,6 +113,9 @@ function makeAnalysis(overrides: Partial<EmotionAnalysis> = {}): EmotionAnalysis
     suggestedComposition: overrides.suggestedComposition ?? 'descent',
     moments: overrides.moments ?? [defaultMoment],
     reflectiveQuestion: overrides.reflectiveQuestion,
+    confidence: overrides.confidence,
+    primaryState: overrides.primaryState,
+    sarcasmDetected: overrides.sarcasmDetected,
   };
 }
 
@@ -1239,5 +1242,243 @@ describe('Cowen & Keltner (v5) state-specific mineral pigments & brush choreogra
       expect(plan.regions[0].visualRationale).not.toContain('—');
       expect(plan.regions[0].visualRationale).not.toContain(' – ');
     }
+  });
+});
+
+describe('v5.1 / v5.2 Pigment & rationale deduplication, muted/distress registers, and tone controls', () => {
+  const stripPigment = (rationale: string, pigmentName: string): string =>
+    rationale.split(pigmentName).join('{PIGMENT}').toLowerCase().trim();
+
+  it('deduplicates pigments and visualRationale templates across all multi-region entries', () => {
+    const scenarios: EmotionAnalysis[] = [
+      // 2-moment library stall sharing state + motif
+      makeAnalysis({
+        primary: 'frustration',
+        primaryState: 'exasperation',
+        suggestedComposition: 'passage',
+        relationship: 'chronological-shift',
+        moments: [
+          makeMoment({ id: 'lib-1', role: 'dominant', emotion: 'frustration', state: 'exasperation', motif: 'interrupted-effort', position: 0.25, weight: 0.55 }),
+          makeMoment({ id: 'lib-2', role: 'supporting', emotion: 'frustration', state: 'exasperation', motif: 'interrupted-effort', position: 0.75, weight: 0.45 }),
+        ],
+        seed: 9101,
+      }),
+      // 2-moment deadpan sarcasm sharing exasperation
+      makeAnalysis({
+        primary: 'frustration',
+        primaryState: 'exasperation',
+        sarcasmDetected: true,
+        suggestedComposition: 'passage',
+        moments: [
+          makeMoment({ id: 'sar-1', role: 'dominant', emotion: 'frustration', state: 'exasperation', position: 0.2, weight: 0.55 }),
+          makeMoment({ id: 'sar-2', role: 'supporting', emotion: 'frustration', state: 'exasperation', position: 0.8, weight: 0.45 }),
+        ],
+        seed: 9102,
+      }),
+      // 3-moment angry bad day sharing anger
+      makeAnalysis({
+        primary: 'frustration',
+        primaryState: 'anger',
+        suggestedComposition: 'collision',
+        moments: [
+          makeMoment({ id: 'ang-1', role: 'dominant', emotion: 'frustration', state: 'anger', position: 0.15, weight: 0.45 }),
+          makeMoment({ id: 'ang-2', role: 'supporting', emotion: 'frustration', state: 'anger', position: 0.5, weight: 0.35 }),
+          makeMoment({ id: 'ang-3', role: 'accent', emotion: 'frustration', state: 'anger', position: 0.85, weight: 0.2 }),
+        ],
+        seed: 9103,
+      }),
+      // 3-moment boredom sharing boredom
+      makeAnalysis({
+        primary: 'calm',
+        primaryState: 'boredom',
+        suggestedComposition: 'horizon',
+        moments: [
+          makeMoment({ id: 'bor-1', role: 'dominant', emotion: 'calm', state: 'boredom', position: 0.15, weight: 0.45 }),
+          makeMoment({ id: 'bor-2', role: 'supporting', emotion: 'calm', state: 'boredom', position: 0.5, weight: 0.35 }),
+          makeMoment({ id: 'bor-3', role: 'accent', emotion: 'calm', state: 'boredom', position: 0.85, weight: 0.2 }),
+        ],
+        seed: 9104,
+      }),
+      // 3-moment 6-sentence full-arc entry
+      makeAnalysis({
+        primary: 'hope',
+        primaryState: 'relief',
+        relationship: 'chronological-shift',
+        suggestedComposition: 'passage',
+        moments: [
+          makeMoment({ id: 'arc-1', role: 'supporting', emotion: 'anxiety', state: 'overwhelm', position: 0.12, weight: 0.33 }),
+          makeMoment({ id: 'arc-2', role: 'accent', emotion: 'frustration', state: 'tension', position: 0.48, weight: 0.32 }),
+          makeMoment({ id: 'arc-3', role: 'dominant', emotion: 'hope', state: 'relief', position: 0.88, weight: 0.35 }),
+        ],
+        seed: 9105,
+      }),
+    ];
+
+    for (const analysis of scenarios) {
+      const plan = directComposition(analysis);
+      const pigmentIds = plan.regions.map((r) => r.pigmentId);
+      const skeletons = plan.regions.map((r) => stripPigment(r.visualRationale, r.pigmentName));
+      expect(new Set(pigmentIds).size).toBe(plan.regions.length);
+      expect(new Set(skeletons).size).toBe(plan.regions.length);
+      for (const r of plan.regions) {
+        expect(r.visualRationale).not.toContain('—');
+        expect(r.visualRationale).not.toContain(' – ');
+      }
+    }
+  });
+
+  it('renders low-confidence ambivalence, short distress ("fix me"), and bleak days in muted registers with zero serenity phrasing', () => {
+    const MUTED_PIGMENTS = new Set([
+      'paynes_slate',
+      'warm_sand_sienna',
+      'sepia_umber',
+      'natural_indigo',
+      'prussian_steel',
+      'burnt_sienna',
+      'oxblood_crimson',
+    ]);
+    const FORBIDDEN_SERENITY_RE = /\b(calm|quiet|quietly|serene|unhurried|peaceful)\b|luminous rest|breathing room/i;
+
+    const lowConfAmbivalence = directComposition(
+      makeAnalysis({
+        primary: 'melancholy',
+        primaryState: 'ambivalence',
+        confidence: 0.22,
+        valence: -0.04,
+        wordCount: 1,
+        suggestedComposition: 'solitude',
+        moments: [makeMoment({ id: 'amb', emotion: 'melancholy', state: 'ambivalence', weight: 1, quote: 'hmm' })],
+        seed: 9201,
+      })
+    );
+    const shortDistress = directComposition(
+      makeAnalysis({
+        primary: 'melancholy',
+        primaryState: 'overwhelm',
+        confidence: 0.65,
+        valence: -0.62,
+        wordCount: 2,
+        suggestedComposition: 'stillness',
+        moments: [makeMoment({ id: 'fix', emotion: 'melancholy', state: 'overwhelm', weight: 1, quote: 'fix me' })],
+        seed: 9202,
+      })
+    );
+    const bleakWaste = directComposition(
+      makeAnalysis({
+        primary: 'melancholy',
+        primaryState: 'disappointment',
+        confidence: 0.72,
+        valence: -0.58,
+        wordCount: 10,
+        suggestedComposition: 'descent',
+        moments: [
+          makeMoment({ id: 'bl1', role: 'dominant', emotion: 'melancholy', state: 'disappointment', position: 0.25, weight: 0.55 }),
+          makeMoment({ id: 'bl2', role: 'supporting', emotion: 'melancholy', state: 'disappointment', position: 0.75, weight: 0.45 }),
+        ],
+        seed: 9203,
+      })
+    );
+
+    // Short distress must never fall back to airy stillness!
+    expect(shortDistress.compositionId).not.toBe('stillness');
+    expect(shortDistress.drips.length).toBeGreaterThanOrEqual(1);
+
+    for (const plan of [lowConfAmbivalence, shortDistress, bleakWaste]) {
+      for (const r of plan.regions) {
+        expect(MUTED_PIGMENTS.has(r.pigmentId)).toBe(true);
+        expect(r.visualRationale).not.toMatch(FORBIDDEN_SERENITY_RE);
+      }
+    }
+  });
+
+  it('visibly shifts the composition plan across tone controls on ALL emotions including calm and gratitude', () => {
+    const cases: Array<{ primary: EmotionId; comp: CompositionId; state: ExperientialState }> = [
+      { primary: 'calm', comp: 'horizon', state: 'stillness' },
+      { primary: 'gratitude', comp: 'embrace', state: 'intimacy' },
+      { primary: 'joy', comp: 'ascent', state: 'contentment' },
+      { primary: 'melancholy', comp: 'descent', state: 'loneliness' },
+      { primary: 'anxiety', comp: 'labyrinth', state: 'overwhelm' },
+    ];
+
+    const avgWashOpacity = (p: ReturnType<typeof directComposition>) => {
+      const vals = [...p.flatWashes.map((w) => w.opacity), ...p.blooms.map((b) => b.opacity)];
+      return vals.reduce((a, v) => a + v, 0) / Math.max(1, vals.length);
+    };
+    const avgCapillary = (p: ReturnType<typeof directComposition>) => {
+      const vals = [...p.flatWashes.map((w) => w.capillary), ...p.blooms.map((b) => b.capillary)];
+      return vals.reduce((a, v) => a + v, 0) / Math.max(1, vals.length);
+    };
+
+    for (const c of cases) {
+      const base = directComposition(
+        makeAnalysis({
+          primary: c.primary,
+          primaryState: c.state,
+          suggestedComposition: c.comp,
+          dimensions: makeDimensions({ intensity: 0.48, conflict: 0.26, energy: 0.44 }),
+          moments: [makeMoment({ id: 't1', emotion: c.primary, state: c.state, weight: 1 })],
+          seed: 9300,
+        })
+      );
+      const intense = directComposition(
+        makeAnalysis({
+          primary: c.primary,
+          primaryState: c.state,
+          suggestedComposition: c.comp,
+          dimensions: makeDimensions({ intensity: 0.84, conflict: 0.32, energy: 0.72 }),
+          moments: [makeMoment({ id: 't1', emotion: c.primary, state: c.state, weight: 1 })],
+          seed: 9300,
+        })
+      );
+      const peaceful = directComposition(
+        makeAnalysis({
+          primary: c.primary,
+          primaryState: c.state,
+          suggestedComposition: c.comp,
+          dimensions: makeDimensions({ intensity: 0.22, conflict: 0.1, energy: 0.24 }),
+          moments: [makeMoment({ id: 't1', emotion: c.primary, state: c.state, weight: 1 })],
+          seed: 9300,
+        })
+      );
+      const complicated = directComposition(
+        makeAnalysis({
+          primary: c.primary,
+          primaryState: c.state,
+          suggestedComposition: c.comp,
+          dimensions: makeDimensions({ intensity: 0.56, conflict: 0.74, energy: 0.52 }),
+          moments: [makeMoment({ id: 't1', emotion: c.primary, state: c.state, weight: 1 })],
+          seed: 9300,
+        })
+      );
+
+      expect(avgWashOpacity(intense)).toBeGreaterThan(avgWashOpacity(base) + 0.08);
+      expect(intense.wetStrokes.length).toBeGreaterThan(base.wetStrokes.length);
+      expect(avgWashOpacity(peaceful)).toBeLessThan(avgWashOpacity(base) - 0.05);
+      expect(avgCapillary(complicated)).toBeGreaterThan(avgCapillary(base) + 0.05);
+      expect(complicated.flatWashes.length).toBeGreaterThan(base.flatWashes.length);
+    }
+  });
+
+  it('directs and prepares a 30,000-character entry analysis well under 250ms', () => {
+    const start = performance.now();
+    const hugeEntryAnalysis = makeAnalysis({
+      primary: 'frustration',
+      primaryState: 'exasperation',
+      wordCount: 5500,
+      relationship: 'chronological-shift',
+      suggestedComposition: 'passage',
+      moments: [
+        makeMoment({ id: 'h1', role: 'supporting', emotion: 'anxiety', state: 'overwhelm', position: 0.1, weight: 0.34 }),
+        makeMoment({ id: 'h2', role: 'dominant', emotion: 'frustration', state: 'exasperation', position: 0.5, weight: 0.38 }),
+        makeMoment({ id: 'h3', role: 'accent', emotion: 'hope', state: 'relief', position: 0.9, weight: 0.28 }),
+      ],
+      seed: 9400,
+    });
+    const canvas = createMockCanvas(800, 600);
+    const handle = paintEmotion(canvas, hugeEntryAnalysis, { animate: false });
+    const elapsedMs = performance.now() - start;
+
+    expect(handle.getRegions()).toHaveLength(3);
+    expect(elapsedMs).toBeLessThan(250);
   });
 });

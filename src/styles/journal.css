@@ -1277,6 +1277,46 @@ body::before {
   gap: 0.25rem 1.15rem;
 }
 
+/* Lightweight inline confirmation before discarding an unkept painting */
+.discard-confirm {
+  margin-block-start: 0.9rem;
+  padding-block: 0.55rem;
+  padding-inline: 0.95rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 1.15rem;
+  background-color: rgba(248, 244, 236, 0.88);
+  border-inline-start: 2px solid var(--accent-plum);
+  border-radius: 0 6px 6px 0;
+}
+
+.discard-confirm[hidden] {
+  display: none;
+}
+
+.discard-confirm-text {
+  font-family: var(--font-serif);
+  font-size: var(--text-sm);
+  color: var(--ink-primary);
+}
+
+.discard-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 1rem;
+}
+
+.discard-keep-btn {
+  color: var(--accent-plum);
+}
+
+.discard-proceed-btn {
+  color: var(--ink-primary);
+}
+
 /* Past Days archive below the fold */
 .gallery-section {
   width: 100%;

@@ -21,6 +21,7 @@ interface BackupEnvelope {
 }
 
 const STORAGE_KEY = 'emotion-journal.entries.v1';
+const DRAFT_STORAGE_KEY = 'emotion-journal:draft-v1';
 const MAX_ENTRIES = 240;
 
 const VALID_EMOTIONS: ReadonlySet<EmotionId> = new Set([
@@ -294,6 +295,55 @@ export function updateEntryTitle(
   });
   writeEntries(updated);
   return updated;
+}
+
+export function updateEntryTextureSeed(
+  id: string,
+  textureSeedOffset: number,
+): JournalEntry[] {
+  const existing = loadEntries();
+  const safeOffset = Math.max(0, Math.floor(textureSeedOffset));
+  const now = new Date().toISOString();
+  const updated = existing.map((item) =>
+    item.id === id
+      ? {
+          ...item,
+          seedOffset: safeOffset,
+          textureSeedOffset: safeOffset,
+          updatedAt: now,
+        }
+      : item,
+  );
+  writeEntries(updated);
+  return updated;
+}
+
+export function loadDraft(): string {
+  try {
+    return window.localStorage.getItem(DRAFT_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveDraft(text: string): void {
+  try {
+    if (text.length === 0) {
+      window.localStorage.removeItem(DRAFT_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(DRAFT_STORAGE_KEY, text);
+    }
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
+export function clearDraft(): void {
+  try {
+    window.localStorage.removeItem(DRAFT_STORAGE_KEY);
+  } catch {
+    // Ignore storage cleanup errors.
+  }
 }
 
 export function removeJournalEntry(id: string): JournalEntry[] {

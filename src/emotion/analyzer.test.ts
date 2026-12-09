@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { analyzeJournal, EMOTION_LABELS } from './analyzer';
+import { analyzeJournal, EMOTION_LABELS, splitSentences } from './analyzer';
+import { truncateQuoteCleanly } from './experience';
 import { EXAMPLE_DAYS } from './examples';
 import {
   EMOTION_VAD,
@@ -59,8 +60,9 @@ function assertValidAnalysis(result: EmotionAnalysis, sourceText: string): void 
     expect(score.headline).not.toMatch(/[\u2014\u2013]/);
     expect(score.explanation).not.toMatch(/[\u2014\u2013]/);
     if (score.quote !== undefined) {
-      expect(sourceText.includes(score.quote)).toBe(true);
-      expect(score.quote.trim().length).toBeGreaterThanOrEqual(3);
+      const baseQ = score.quote.endsWith('...') ? score.quote.slice(0, -3) : score.quote;
+      expect(sourceText.includes(baseQ)).toBe(true);
+      expect(baseQ.trim().length).toBeGreaterThanOrEqual(3);
     }
     if (i > 0) {
       expect(score.weight).toBeLessThanOrEqual(result.emotions[i - 1].weight + 1e-6);
@@ -161,11 +163,12 @@ function assertValidAnalysis(result: EmotionAnalysis, sourceText: string): void 
     expect(m.confidence!).toBeLessThanOrEqual(1);
     expect(m.eventSummary?.trim().length).toBeGreaterThan(1);
     expect(m.landingTone?.trim().length).toBeGreaterThan(2);
+    expect(m.explanation.trim().toLowerCase()).not.toBe(result.reflection.trim().toLowerCase());
   }
-  if (result.reflectiveQuestion !== undefined) {
-    expect(result.reflectiveQuestion).not.toMatch(/[\u2014\u2013]/);
-    expect(result.reflectiveQuestion.trim().endsWith('?')).toBe(true);
-  }
+  expect(result.reflectiveQuestion).toBeDefined();
+  expect(result.reflectiveQuestion!.trim().length).toBeGreaterThan(10);
+  expect(result.reflectiveQuestion!).not.toMatch(/[\u2014\u2013]/);
+  expect(result.reflectiveQuestion!.trim().endsWith('?')).toBe(true);
 }
 
 describe('EMOTION_LABELS', () => {
@@ -1037,6 +1040,164 @@ describe('v5 affective architecture: sarcasm, negation, Cowen & Keltner states, 
       expect(m.headline.toLowerCase()).not.toContain('initial weight');
       expect(m.headline.toLowerCase()).not.toContain('heaviness lingering');
     }
+  });
+});
+
+describe('v5.1 / v5.2 multi-sentence arc, short distress, for-good, bleak fallback, tone controls, quote truncation, and 30k perf (#83, #86)', () => {
+  const BANNED_CALM_BLEAK = /\b(calm|quiet|serene|unhurried|peaceful)\b|luminous rest|breathing room/i;
+
+  it('captures full 6-sentence arc across opening, middle inflection, and late closing sentences with unified question', () => {
+    const text =
+      'Woke up late and rushed through a chaotic, anxious morning trying to catch up on missed messages. At noon the client pushed back hard on our proposal and my frustration flared up immediately. After lunch I stepped outside for a quiet walk in the rain to clear my head. Mid afternoon my old college friend unexpectedly called and we laughed about the old days. By early evening the proposal finally got approved and a huge wave of relief hit me. Tonight I am sitting on the balcony feeling deeply grateful and settled.';
+    const res = analyzeJournal(text);
+    assertValidAnalysis(res, text);
+
+    expect(res.moments).toHaveLength(3);
+    expect(res.moments[0].position).toBeLessThan(0.35);
+    expect(res.moments[1].position).toBeGreaterThanOrEqual(0.25);
+    expect(res.moments[1].position).toBeLessThanOrEqual(0.75);
+    expect(res.moments[2].position).toBeGreaterThan(0.65);
+
+    const quotes = new Set(res.moments.map((m) => m.quote.toLowerCase()));
+    const headlines = new Set(res.moments.map((m) => m.headline.toLowerCase()));
+    const explanations = new Set(res.moments.map((m) => m.explanation.toLowerCase()));
+    expect(quotes.size).toBe(3);
+    expect(headlines.size).toBe(3);
+    expect(explanations.size).toBe(3);
+
+    // Closing prompt directly bridges the surfaced opening & closing beats
+    expect(res.reflectiveQuestion!.toLowerCase()).toContain(res.moments[0].headline.toLowerCase());
+    expect(res.reflectiveQuestion!.toLowerCase()).toContain(res.moments[2].headline.toLowerCase());
+  });
+
+  it('FIX #1 (#86): never reads "for good" as joy while keeping genuine positive "good" collocations intact', () => {
+    const quit = 'I wanted to quit trading for good.';
+    const res = analyzeJournal(quit);
+    assertValidAnalysis(res, quit);
+
+    expect(res.emotions.some((e) => e.id === 'joy')).toBe(false);
+    expect(res.emotions.some((e) => e.headline.toLowerCase().includes('quiet gladness'))).toBe(false);
+    expect(res.moments.some((m) => m.headline.toLowerCase().includes('quiet gladness'))).toBe(false);
+    expect(res.valence).toBeLessThan(-0.3);
+    expect(res.title).not.toMatch(BANNED_CALM_BLEAK);
+    expect(res.reflection).not.toMatch(BANNED_CALM_BLEAK);
+
+    const positiveGood = 'We had such a good time sharing good news with good friends today!';
+    const posRes = analyzeJournal(positiveGood);
+    assertValidAnalysis(posRes, positiveGood);
+    expect(posRes.valence).toBeGreaterThan(0.35);
+    expect(posRes.emotions.some((e) => e.id === 'joy' || e.id === 'gratitude')).toBe(true);
+  });
+
+  it('FIX #3 (#86) & #83: handles bleak waste days, short distress ("fix me"), and short unmatched entries without calm/peaceful leakage or duplication', () => {
+    // 1. Bleak waste day
+    const bleak = 'Nothing good happened today. It was all a waste.';
+    const bleakRes = analyzeJournal(bleak);
+    assertValidAnalysis(bleakRes, bleak);
+    expect(bleakRes.valence).toBeLessThan(-0.35);
+    expect(bleakRes.primaryState).toBe('disappointment');
+    expect(bleakRes.title).not.toMatch(BANNED_CALM_BLEAK);
+    expect(bleakRes.reflection).not.toMatch(BANNED_CALM_BLEAK);
+    for (const m of bleakRes.moments) {
+      expect(m.headline).not.toMatch(BANNED_CALM_BLEAK);
+      expect(m.explanation).not.toMatch(BANNED_CALM_BLEAK);
+    }
+
+    // 2. Short acute distress ("fix me", "i'm broken", "not okay", "falling apart", "too much")
+    for (const phrase of ['fix me', "i'm broken", 'not okay', 'falling apart', 'too much']) {
+      const res = analyzeJournal(phrase);
+      assertValidAnalysis(res, phrase);
+      expect(res.valence).toBeLessThan(-0.35);
+      expect(['overwhelm', 'grief', 'tension']).toContain(res.primaryState);
+      expect(res.title).not.toMatch(BANNED_CALM_BLEAK);
+      expect(res.reflection).not.toMatch(BANNED_CALM_BLEAK);
+      expect(res.moments[0].headline).not.toMatch(BANNED_CALM_BLEAK);
+      expect(res.moments[0].explanation).not.toMatch(BANNED_CALM_BLEAK);
+      expect(res.moments[0].explanation).not.toBe(res.reflection);
+    }
+
+    // 3. Short unmatched / ambiguous inputs ("hmm", "idk", "just a day", "...")
+    for (const phrase of ['hmm', 'idk', 'just a day', '...']) {
+      const res = analyzeJournal(phrase);
+      assertValidAnalysis(res, phrase);
+      expect(res.primaryState).toBe('ambivalence');
+      expect(res.confidence!).toBeLessThanOrEqual(0.3);
+      expect(res.valence).toBeLessThanOrEqual(0);
+      expect(res.title).not.toMatch(BANNED_CALM_BLEAK);
+      expect(res.reflection).not.toMatch(BANNED_CALM_BLEAK);
+      expect(res.moments[0].headline).not.toMatch(BANNED_CALM_BLEAK);
+      expect(res.moments[0].explanation).not.toMatch(BANNED_CALM_BLEAK);
+      expect(res.moments[0].explanation).not.toBe(res.reflection);
+    }
+  });
+
+  it('FIX #2 (#86): all 4 toneShift controls update reflection prose and dimensions across calm, gratitude, and active entries', () => {
+    const entries = [
+      'Spent a calm afternoon watching soft clouds drift over the garden.',
+      'Deeply grateful for my sister bringing homemade soup when I was under the weather.',
+      'Woke up nervous before the review, though things smoothed out by evening.',
+    ];
+    for (const text of entries) {
+      const base = analyzeJournal(text);
+      for (const toneShift of ['more-peaceful', 'more-intense', 'more-complicated', 'more-minimal'] as const) {
+        const mod = analyzeJournal(text, { toneShift });
+        assertValidAnalysis(mod, text);
+        expect(mod.reflection).not.toBe(base.reflection);
+        if (toneShift === 'more-intense') {
+          expect(mod.dimensions.intensity).toBeGreaterThanOrEqual(0.78);
+        }
+        if (toneShift === 'more-complicated') {
+          expect(mod.dimensions.conflict).toBeGreaterThanOrEqual(0.65);
+          expect(mod.moments.length).toBeGreaterThanOrEqual(2);
+        }
+        if (toneShift === 'more-minimal') {
+          expect(mod.moments).toHaveLength(1);
+        }
+      }
+    }
+  });
+
+  it('FIX #5 & #6 (#86): cleanly truncates long quotes on word boundaries with ellipsis, preserves abbreviations in splitSentences, and analyzes 30k chars under 500ms', () => {
+    const runOn =
+      'The review meeting went badly and I could not make my case because everyone kept interrupting with contradictory requests while my hands shaking and sat under the table waiting for the hour to end before anyone listened.';
+    const cut = truncateQuoteCleanly(runOn, 90);
+    expect(cut.endsWith('...')).toBe(true);
+    const cutBase = cut.slice(0, -3);
+    expect(runOn.includes(cutBase)).toBe(true);
+    // Must not cut mid-word: next char in source after cutBase must be whitespace or punctuation
+    const endPos = runOn.indexOf(cutBase) + cutBase.length;
+    expect(endPos === runOn.length || /[\s,.;:!?]/.test(runOn[endPos])).toBe(true);
+
+    // 2000+ char multi-paragraph run-on entry
+    const long2000 = `${runOn} `.repeat(10);
+    const r2000 = analyzeJournal(long2000);
+    assertValidAnalysis(r2000, long2000);
+    for (const m of r2000.moments) {
+      if (m.quote.endsWith('...')) {
+        const base = m.quote.slice(0, -3);
+        const idx = long2000.indexOf(base);
+        expect(idx).toBeGreaterThanOrEqual(0);
+        const after = long2000[idx + base.length];
+        expect(after === undefined || /[\s,.;:!?]/.test(after)).toBe(true);
+      }
+    }
+
+    // Abbreviation-safe splitSentences
+    const sents = splitSentences(
+      'Since morning 9:00 a.m. I was working with Dr. Smith on version 3.5. By 6:30 p.m. Mr. Lee approved it.'
+    );
+    expect(sents).toHaveLength(2);
+    expect(sents[0]).toBe('Since morning 9:00 a.m. I was working with Dr. Smith on version 3.5.');
+    expect(sents[1]).toBe('By 6:30 p.m. Mr. Lee approved it.');
+
+    // 30,000-character speed budget (< 500ms)
+    const long30k = `${runOn} `.repeat(150);
+    expect(long30k.length).toBeGreaterThan(30000);
+    const t0 = performance.now();
+    const r30k = analyzeJournal(long30k);
+    const elapsed = performance.now() - t0;
+    expect(elapsed).toBeLessThan(500);
+    assertValidAnalysis(r30k, long30k);
   });
 });
 

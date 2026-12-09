@@ -641,6 +641,95 @@ export const IDIOM_LEXICON: readonly IdiomEntry[] = [
   { phrase: 'nothing happened', weights: { melancholy: 0.85 }, arousalDelta: -0.14, selfContainedNegation: true },
   { phrase: 'stared at the ceiling', weights: { melancholy: 1.0 }, arousalDelta: -0.14 },
   { phrase: 'waiting for the clock', weights: { melancholy: 0.95 }, arousalDelta: -0.12 },
+
+  // Joy & Positive "good" collocations (bare "good" removed so "for good" never reads as joy)
+  { phrase: 'good day', weights: { joy: 0.95, calm: 0.35 } },
+  { phrase: 'good news', weights: { joy: 1.2, excitement: 0.45 } },
+  { phrase: 'good time', weights: { joy: 1.0, gratitude: 0.3 } },
+  { phrase: 'good times', weights: { joy: 0.95, nostalgia: 0.55 } },
+  { phrase: 'good mood', weights: { joy: 1.05, calm: 0.3 } },
+  { phrase: 'good company', weights: { gratitude: 0.95, joy: 0.6 } },
+  { phrase: 'good friend', weights: { gratitude: 0.85, joy: 0.45 } },
+  { phrase: 'good friends', weights: { gratitude: 0.9, joy: 0.5 } },
+  { phrase: 'good book', weights: { calm: 0.85, joy: 0.3 } },
+  { phrase: 'felt good', weights: { joy: 1.05, calm: 0.35 } },
+  { phrase: 'feels good', weights: { joy: 1.05, calm: 0.35 } },
+  { phrase: 'feel good', weights: { joy: 0.95, calm: 0.3 } },
+  { phrase: 'so good', weights: { joy: 0.95, gratitude: 0.25 } },
+  { phrase: 'really good', weights: { joy: 0.9, calm: 0.25 } },
+  { phrase: 'pretty good', weights: { joy: 0.75, calm: 0.3 } },
+  { phrase: 'good old days', weights: { nostalgia: 1.35, joy: 0.35 } },
+  { phrase: 'good laugh', weights: { joy: 1.25 } },
+  { phrase: 'good energy', weights: { joy: 0.9, excitement: 0.45 } },
+  { phrase: 'good memory', weights: { nostalgia: 1.05, joy: 0.45 } },
+  { phrase: 'good memories', weights: { nostalgia: 1.15, joy: 0.45 } },
+  { phrase: 'all good', weights: { calm: 0.75, joy: 0.35 } },
+
+  // Non-joy "good" idioms, finality, bleakness, and waste
+  { phrase: 'for good', weights: { melancholy: 0.65, frustration: 0.35 }, arousalDelta: -0.04 },
+  { phrase: 'quit for good', weights: { frustration: 1.15, melancholy: 1.05 }, arousalDelta: -0.04 },
+  { phrase: 'wanted to quit', weights: { frustration: 1.05, melancholy: 1.05 }, arousalDelta: -0.04 },
+  { phrase: 'want to quit', weights: { frustration: 1.05, melancholy: 1.0 }, arousalDelta: -0.04 },
+  { phrase: 'ready to quit', weights: { frustration: 1.1, melancholy: 0.95 }, arousalDelta: -0.04 },
+  { phrase: 'nothing good happened', weights: { melancholy: 1.5, frustration: 0.35 }, arousalDelta: -0.08, selfContainedNegation: true },
+  { phrase: 'nothing good', weights: { melancholy: 1.35, frustration: 0.4 }, arousalDelta: -0.08, selfContainedNegation: true },
+  { phrase: 'no good', weights: { melancholy: 1.1, frustration: 0.55 }, arousalDelta: -0.04, selfContainedNegation: true },
+  { phrase: 'good riddance', weights: { frustration: 1.35 }, arousalDelta: 0.06 },
+  { phrase: 'too good to be true', weights: { anxiety: 1.05, melancholy: 0.45 }, arousalDelta: 0.04 },
+  { phrase: 'all a waste', weights: { melancholy: 1.45, frustration: 0.75 }, arousalDelta: -0.06 },
+  { phrase: 'complete waste', weights: { melancholy: 1.4, frustration: 0.8 }, arousalDelta: -0.04 },
+  { phrase: 'waste of a day', weights: { melancholy: 1.45, frustration: 0.7 }, arousalDelta: -0.06 },
+  { phrase: 'wasted day', weights: { melancholy: 1.4, frustration: 0.65 }, arousalDelta: -0.06 },
+  { phrase: 'a waste', weights: { melancholy: 1.15, frustration: 0.55 }, arousalDelta: -0.06 },
+  { phrase: 'waste of time', weights: { frustration: 1.35, melancholy: 0.55 }, arousalDelta: 0.04 },
+
+  // Frustration / workplace breakdown cues
+  { phrase: 'went badly', weights: { frustration: 1.05, melancholy: 0.6 }, arousalDelta: 0.04 },
+  { phrase: 'hands shook', weights: { anxiety: 1.35 }, arousalDelta: 0.14 },
+  { phrase: 'could not make my case', weights: { frustration: 1.15, anxiety: 0.45 }, arousalDelta: 0.06, selfContainedNegation: true },
+  { phrase: 'kept interrupting', weights: { frustration: 1.25 }, arousalDelta: 0.08 },
+
+  // Acute short distress & cry-for-help phrases (NEVER calm/peaceful)
+  { phrase: 'fix me', weights: { melancholy: 1.55, anxiety: 0.85 }, arousalDelta: 0.08 },
+  { phrase: 'help me', weights: { anxiety: 1.35, melancholy: 1.15 }, arousalDelta: 0.14 },
+  { phrase: 'save me', weights: { anxiety: 1.35, melancholy: 1.15 }, arousalDelta: 0.14 },
+  { phrase: "i'm broken", weights: { melancholy: 1.65, anxiety: 0.55 }, arousalDelta: -0.06 },
+  { phrase: 'im broken', weights: { melancholy: 1.65, anxiety: 0.55 }, arousalDelta: -0.06 },
+  { phrase: 'i am broken', weights: { melancholy: 1.65, anxiety: 0.55 }, arousalDelta: -0.06 },
+  { phrase: 'feel broken', weights: { melancholy: 1.6, anxiety: 0.5 }, arousalDelta: -0.06 },
+  { phrase: 'feeling broken', weights: { melancholy: 1.6, anxiety: 0.5 }, arousalDelta: -0.06 },
+  { phrase: 'so broken', weights: { melancholy: 1.6, anxiety: 0.5 }, arousalDelta: -0.06 },
+  { phrase: "i'm not okay", weights: { melancholy: 1.5, anxiety: 0.85 }, arousalDelta: 0.04, selfContainedNegation: true },
+  { phrase: 'im not okay', weights: { melancholy: 1.5, anxiety: 0.85 }, arousalDelta: 0.04, selfContainedNegation: true },
+  { phrase: 'i am not okay', weights: { melancholy: 1.5, anxiety: 0.85 }, arousalDelta: 0.04, selfContainedNegation: true },
+  { phrase: 'not okay', weights: { melancholy: 1.45, anxiety: 0.85 }, arousalDelta: 0.04, selfContainedNegation: true },
+  { phrase: "i'm not ok", weights: { melancholy: 1.5, anxiety: 0.85 }, arousalDelta: 0.04, selfContainedNegation: true },
+  { phrase: 'im not ok', weights: { melancholy: 1.5, anxiety: 0.85 }, arousalDelta: 0.04, selfContainedNegation: true },
+  { phrase: 'not ok', weights: { melancholy: 1.45, anxiety: 0.85 }, arousalDelta: 0.04, selfContainedNegation: true },
+  { phrase: 'all too much', weights: { anxiety: 1.4, melancholy: 0.95 }, arousalDelta: 0.12 },
+  { phrase: 'too much', weights: { anxiety: 1.25, melancholy: 0.85 }, arousalDelta: 0.08 },
+  { phrase: 'falling apart', weights: { melancholy: 1.45, anxiety: 1.1 }, arousalDelta: 0.1 },
+  { phrase: 'fall apart', weights: { melancholy: 1.35, anxiety: 0.95 }, arousalDelta: 0.08 },
+  { phrase: "can't do this", weights: { anxiety: 1.35, melancholy: 1.2 }, arousalDelta: 0.1, selfContainedNegation: true },
+  { phrase: 'cant do this', weights: { anxiety: 1.35, melancholy: 1.2 }, arousalDelta: 0.1, selfContainedNegation: true },
+  { phrase: 'cannot do this', weights: { anxiety: 1.35, melancholy: 1.2 }, arousalDelta: 0.1, selfContainedNegation: true },
+  { phrase: "can't take this", weights: { anxiety: 1.35, melancholy: 1.15 }, arousalDelta: 0.12, selfContainedNegation: true },
+  { phrase: 'cant take this', weights: { anxiety: 1.35, melancholy: 1.15 }, arousalDelta: 0.12, selfContainedNegation: true },
+  { phrase: 'make it stop', weights: { anxiety: 1.5, melancholy: 1.1 }, arousalDelta: 0.16 },
+  { phrase: 'losing it', weights: { anxiety: 1.45, frustration: 0.65 }, arousalDelta: 0.18 },
+  { phrase: 'barely holding on', weights: { melancholy: 1.4, anxiety: 1.1 }, arousalDelta: 0.06, selfContainedNegation: true },
+  { phrase: 'hanging by a thread', weights: { anxiety: 1.35, melancholy: 1.15 }, arousalDelta: 0.08 },
+  { phrase: 'empty inside', weights: { melancholy: 1.6 }, arousalDelta: -0.1 },
+  { phrase: 'feel empty', weights: { melancholy: 1.45 }, arousalDelta: -0.08 },
+  { phrase: 'feeling empty', weights: { melancholy: 1.45 }, arousalDelta: -0.08 },
+  { phrase: 'feel numb', weights: { melancholy: 1.5, anxiety: 0.35 }, arousalDelta: -0.12 },
+  { phrase: 'feeling numb', weights: { melancholy: 1.5, anxiety: 0.35 }, arousalDelta: -0.12 },
+  { phrase: 'nothing feels right', weights: { melancholy: 1.5, anxiety: 0.6 }, arousalDelta: -0.04, selfContainedNegation: true },
+  { phrase: 'done with today', weights: { frustration: 1.1, melancholy: 1.05 }, arousalDelta: -0.04 },
+  { phrase: 'at my breaking point', weights: { anxiety: 1.45, frustration: 0.9, melancholy: 0.85 }, arousalDelta: 0.16 },
+  { phrase: 'breaking down', weights: { melancholy: 1.45, anxiety: 1.05 }, arousalDelta: 0.08 },
+  { phrase: "can't breathe", weights: { anxiety: 1.65, melancholy: 0.5 }, arousalDelta: 0.2, selfContainedNegation: true },
+  { phrase: 'cant breathe', weights: { anxiety: 1.65, melancholy: 0.5 }, arousalDelta: 0.2, selfContainedNegation: true },
   { phrase: 'let them down', weights: { melancholy: 1.35, anxiety: 0.5 } },
   { phrase: 'let her down', weights: { melancholy: 1.35, anxiety: 0.5 } },
   { phrase: 'let him down', weights: { melancholy: 1.35, anxiety: 0.5 } },
@@ -823,7 +912,6 @@ export const WORD_LEXICON: Record<string, EmotionWeights> = {
   wonderful: { joy: 1.05, gratitude: 0.45, wonder: 0.35 },
   fantastic: { joy: 1.05, excitement: 0.55 },
   great: { joy: 0.7, excitement: 0.2 },
-  good: { joy: 0.45, calm: 0.2 },
   sweet: { joy: 0.65, gratitude: 0.45 },
   danced: { joy: 1.1, excitement: 0.55 },
   dancing: { joy: 1.05, excitement: 0.55 },
@@ -1194,6 +1282,10 @@ export const WORD_LEXICON: Record<string, EmotionWeights> = {
   uneventful: { melancholy: 0.7 },
   letdown: { melancholy: 1.45, frustration: 0.15 },
   unfulfilled: { melancholy: 1.2 },
+  waste: { melancholy: 0.9, frustration: 0.65 },
+  interrupting: { frustration: 0.85 },
+  interrupted: { frustration: 0.75 },
+  contradictory: { frustration: 0.7, anxiety: 0.35 },
   envious: { frustration: 1.05, melancholy: 0.85, anxiety: 0.3 },
   envy: { frustration: 1.05, melancholy: 0.85, anxiety: 0.3 },
   jealous: { frustration: 1.1, melancholy: 0.85, anxiety: 0.35 },
@@ -1704,8 +1796,8 @@ export const EMOTION_COPY_BANK: Record<EmotionId, EmotionCopyBank> = {
         explanation: 'You put real care into getting ready, and that steady groundwork gives you room to breathe easy.',
       },
       rest: {
-        headline: 'Quiet shelter',
-        explanation: 'You carved out a gentle refuge in the afternoon, letting simple sensory stillness settle your shoulders.',
+        headline: 'Quiet breathing room',
+        explanation: 'There is an unhurried pocket of ease here, giving your shoulders room to finally drop.',
       },
       nature: {
         headline: 'Open-air serenity',
@@ -1785,7 +1877,7 @@ export const EMOTION_COPY_BANK: Record<EmotionId, EmotionCopyBank> = {
     themes: {
       memory: {
         headline: 'Treasured old echoes',
-        explanation: 'Reopening small artifacts from the past brought old seasons back with vivid, tender warmth.',
+        explanation: 'Remembering earlier seasons brought familiar warmth back into the room with you.',
       },
       connection: {
         headline: 'Longing for familiar voices',
@@ -1803,7 +1895,7 @@ export const EMOTION_COPY_BANK: Record<EmotionId, EmotionCopyBank> = {
       explanation: 'There is a quiet, tender heaviness tucked into these words, asking for gentleness rather than haste.',
     },
     strong: {
-      headline: 'Deep quiet sorrow',
+      headline: 'Deep, heavy sorrow',
       explanation: 'Your entry carries an honest, lingering sadness today, the kind of weight that deserves soft ground and patience.',
     },
     themes: {
@@ -1820,8 +1912,8 @@ export const EMOTION_COPY_BANK: Record<EmotionId, EmotionCopyBank> = {
         explanation: 'Your words carry the tender hollowness of missing warmth or feeling a little too far from company.',
       },
       rest: {
-        headline: 'Hushed solitude',
-        explanation: 'A soft, quiet blue hangs gently over the room, inviting stillness rather than forcing cheer.',
+        headline: 'Quiet, low-key weight',
+        explanation: 'The pace slowed down into a muted, heavy quiet that did not ask to be rushed past.',
       },
     },
   },
@@ -2144,16 +2236,16 @@ export const TITLE_NOUNS: Record<EmotionId, readonly string[]> = {
 };
 
 export const NEUTRAL_TITLES: readonly string[] = [
-  'Quiet Study on Pale Paper',
-  'Open Linen at Rest',
-  'Soft Light on Blank Paper',
-  'Unhurried Pause in Mist',
+  'Unspoken Outline',
+  'Held Between Words',
+  'Open Slate Page',
+  'Muted Margin Note',
 ];
 
 export const NEUTRAL_REFLECTIONS: readonly string[] = [
-  'Your page rests in gentle stillness, leaving room for whatever small feeling wants to surface next.',
-  'Today reads hushed and unhurried, like clean watercolor paper waiting calmly in soft morning light.',
-  'There is a quiet, steady pause in these words, giving the day open space to breathe.',
+  'This reads like an open, sparse note, so the canvas holds a muted frame until you want to say more.',
+  "It sounds like there isn't much to go on yet, leaving a muted, open frame rather than guessing what sits underneath.",
+  'There seems to be very little put into words yet, so this holds an unassuming, muted space until more surfaces.',
 ];
 
 /**
@@ -2223,7 +2315,7 @@ export const PAIR_REFLECTIONS: Record<string, string> = {
   'anxiety+excitement':
     'You stand at the edge of something meaningful, nerves humming alongside bright anticipation for what comes next.',
   'calm+melancholy':
-    'There is a hushed, rainy gentleness to your words, where quiet sadness rests inside a peaceful stillness.',
+    'There is a quiet, muted steadiness to your words, where low energy sits beside a settled, unhurried pace.',
   'hope+melancholy':
     'Even inside a tender heaviness, your words keep a pale window open toward gentler light ahead.',
   'gratitude+joy':

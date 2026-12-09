@@ -19,7 +19,7 @@ import {
   type EmotionWeights,
   type IdiomEntry,
 } from './lexicon';
-import { buildExperienceLayer, type ClauseSummary } from './experience';
+import { buildExperienceLayer, truncateQuoteCleanly, type ClauseSummary } from './experience';
 import {
   EMOTION_VAD,
   IMPLICIT_IMAGERY_PATTERNS,
@@ -279,14 +279,44 @@ const LAUGH_VERBS = new Set<string>([
 const CONCESSIVE_STARTERS = new Set<string>(['although', 'though', 'while']);
 
 /**
- * Protect abbreviations ("a.m.", "p.m.", "Mr.", "Dr.") and clock colons ("9:00")
- * 1-to-1 so sentence/clause boundary regexes never split inside times or honorifics.
+ * Protect abbreviations ("a.m.", "p.m.", "Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Sr.", "Jr.",
+ * "St.", "vs.", "etc.", "e.g.", "i.e."), decimal numbers ("9.5"), and clock colons ("9:00")
+ * 1-to-1 so sentence/clause boundary regexes never split inside times, decimals, or honorifics.
  */
 function maskNonBoundaryPunctuation(text: string): string {
   return text
     .replace(/\b([ap])\.m\./gi, (_, ap: string) => `${ap}_m_`)
-    .replace(/\b(Mr|Mrs|Ms|Dr|St)\./gi, (_, title: string) => `${title}_`)
+    .replace(/\b([ei])\.([ge])\./gi, (_, a: string, b: string) => `${a}_${b}_`)
+    .replace(/\b(Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc)\./gi, (_, abbr: string) => `${abbr}_`)
+    .replace(/(\d)\.(\d)/g, '$1_$2')
     .replace(/(\d):(\d{2})/g, '$1_$2');
+}
+
+/**
+ * Shared abbreviation-safe sentence splitter (protects a.m., p.m., Mr., Dr., decimals, etc.).
+ */
+export function splitSentences(text: string): string[] {
+  const safe = typeof text === 'string' ? text : '';
+  const norm = normalizeQuotesKeepOffsets(safe);
+  const masked = maskNonBoundaryPunctuation(norm);
+  const out: string[] = [];
+  const sentenceRegex = /[^.!?\n\u2026]+(?:[.!?\u2026]+|$)/g;
+  let m: RegExpExecArray | null = sentenceRegex.exec(masked);
+  while (m !== null) {
+    const rawSeg = m[0];
+    const leadTrim = rawSeg.length - rawSeg.trimStart().length;
+    const trailTrim = rawSeg.length - rawSeg.trimEnd().length;
+    const start = m.index + leadTrim;
+    const end = m.index + rawSeg.length - trailTrim;
+    if (end > start) {
+      const segment = safe.slice(start, end);
+      if (/[A-Za-z0-9]/.test(segment)) {
+        out.push(segment);
+      }
+    }
+    m = sentenceRegex.exec(masked);
+  }
+  return out;
 }
 
 /**
@@ -1137,7 +1167,8 @@ const DANGLE_END_WORDS = new Set([
   'my', 'your', 'our', 'their', 'his', 'her', 'its', 'who', 'which', 'whom',
   'is', 'are', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had',
   'will', 'would', 'could', 'should', 'can', 'may', 'might', 'must', 'shall',
-  'bring', 'make', 'get', 'take', 'give', 'keep', 'feel', 'felt',
+  'bring', 'make', 'made', 'get', 'got', 'take', 'took', 'give', 'gave', 'keep', 'kept',
+  'feel', 'felt', 'sat', 'stood', 'went', 'tried', 'saw', 'told', 'said',
   'very', 'really', 'too', 'quite', 'rather', 'just', 'only', 'even', 'still',
   'not', 'no', 'never', 'almost', 'nearly', 'how', 'fast', 'much', 'many',
   'some', 'any', 'every', 'all', 'both', 'each', 'big', 'small', 'crowded', 'old', 'new', 'next', 'last', 'first',
@@ -1298,7 +1329,12 @@ function sliceQuoteFromClause(
     .replace(/["'\u201C\u201D\u2018\u2019,;:]+$/, '')
     .trim();
 
-  if (quote.length < 3 || !originalText.includes(quote)) {
+  if (quote.length > 130) {
+    quote = truncateQuoteCleanly(quote, 130);
+  }
+
+  const baseCheck = quote.endsWith('...') ? quote.slice(0, -3) : quote;
+  if (baseCheck.length < 3 || !originalText.includes(baseCheck)) {
     return undefined;
   }
   return quote;
@@ -1558,7 +1594,17 @@ function buildArc(clauseAnalyses: ClauseAnalysis[], fallbackPrimary: EmotionId, 
       bucket.arousalDelta += c.arousalDelta;
       bySentence.set(c.segment.sentenceIndex, bucket);
     }
-    grouped = Array.from(bySentence.values()).slice(0, 8);
+    const allSentences = Array.from(bySentence.values());
+    if (allSentences.length <= 8) {
+      grouped = allSentences;
+    } else {
+      // Sample 8 sentences evenly across start -> middle -> end so long entries never drop their ending
+      grouped = [];
+      for (let i = 0; i < 8; i += 1) {
+        const idx = Math.round((i * (allSentences.length - 1)) / 7);
+        grouped.push(allSentences[idx]);
+      }
+    }
   }
 
   const rawPoints: Array<{ emotion: EmotionId | null; valence: number; arousal: number; hasSignal: boolean }> =
@@ -1642,20 +1688,20 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
         label: EMOTION_LABELS.calm,
         weight: 1,
         intensity: 0.18,
-        headline: 'Quiet stillness',
-        explanation: 'The page rests quietly in pale light, waiting for whatever moment you feel ready to share.',
+        headline: 'Unmarked page',
+        explanation: 'With no words on the page yet, there is no emotional cue to read into.',
       },
     ];
-    const emptyArc: ArcPoint[] = [{ position: 0.5, emotion: 'calm', valence: 0.12, arousal: 0.16 }];
+    const emptyArc: ArcPoint[] = [{ position: 0.5, emotion: 'calm', valence: -0.02, arousal: 0.18 }];
     const emptyExp = buildExperienceLayer({
       originalText: '',
       clauses: [],
       emotions: emptyEmotions,
       arc: emptyArc,
-      valence: 0.12,
-      arousal: 0.16,
+      valence: -0.02,
+      arousal: 0.18,
       complexity: 0,
-      entryVad: { valence: 0.12, arousal: 0.16, dominance: 0.62 },
+      entryVad: { valence: -0.02, arousal: 0.18, dominance: 0.5 },
       profile: extractPsycholinguisticProfile([]),
       themes: [],
       hasPriorAnxietyRelief: false,
@@ -1668,9 +1714,9 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
     return {
       primary: 'calm',
       emotions: emptyEmotions,
-      valence: 0.12,
-      arousal: 0.16,
-      complexity: 0,
+      valence: -0.02,
+      arousal: emptyExp.adjustedArousal ?? 0.18,
+      complexity: emptyExp.adjustedComplexity ?? 0,
       arc: emptyArc,
       title: emptyExp.title,
       reflection: emptyExp.reflection,
@@ -1685,6 +1731,7 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
       confidence: emptyExp.confidence,
       primaryState: emptyExp.primaryState,
       sarcasmDetected: false,
+      ...(emptyExp.reflectiveQuestion ? { reflectiveQuestion: emptyExp.reflectiveQuestion } : {}),
     };
   }
 
@@ -1844,7 +1891,7 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
     0
   );
   const rawConfidence = isNeutral
-    ? 0.34
+    ? 0.28
     : roundTo(
         clamp(
           0.32 +
@@ -1865,19 +1912,19 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
         id: 'calm',
         label: EMOTION_LABELS.calm,
         weight: 1,
-        intensity: 0.24,
-        headline: 'Quiet, understated day',
-        explanation: 'This reads like a calm, matter-of-fact note, leaving quiet breathing room on the page.',
+        intensity: 0.22,
+        headline: 'Understated, open note',
+        explanation: 'A brief phrase like this carries too little explicit emotional signal on its own, leaving the meaning deliberately open.',
       },
     ];
-    const neutralArousal = roundTo(clamp(0.2 + styleCues.arousalShift, 0.08, 0.5), 4);
-    const neutralArc: ArcPoint[] = [{ position: 0.5, emotion: 'calm', valence: 0.14, arousal: 0.2 }];
+    const neutralArousal = roundTo(clamp(0.22 + styleCues.arousalShift, 0.1, 0.48), 4);
+    const neutralArc: ArcPoint[] = [{ position: 0.5, emotion: 'calm', valence: -0.02, arousal: 0.22 }];
     const neutralExp = buildExperienceLayer({
       originalText: safeText,
       clauses: clauseSummaries,
       emotions: neutralEmotions,
       arc: neutralArc,
-      valence: 0.14,
+      valence: -0.02,
       arousal: neutralArousal,
       complexity: 0,
       entryVad,
@@ -1893,7 +1940,7 @@ export function analyzeJournal(text: string, correction?: ArtistCorrection): Emo
     return {
       primary: 'calm',
       emotions: neutralEmotions,
-      valence: 0.14,
+      valence: -0.02,
       arousal: neutralExp.adjustedArousal ?? neutralArousal,
       complexity: neutralExp.adjustedComplexity ?? 0,
       arc: neutralArc,
