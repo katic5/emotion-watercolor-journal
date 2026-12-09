@@ -1,24 +1,47 @@
-import type { EmotionAnalysis, EmotionId } from '../emotion/types';
+import type { CompositionId, EmotionAnalysis, EmotionId } from '../emotion/types';
 import { EMOTION_PALETTES, getEmotionSwatch } from './palettes';
 import { configureCanvasSize, drawWatercolorPaper } from './paper';
+import type { PigmentId } from './pigments';
 import {
-  buildCompositionPlan,
+  directComposition,
+  hitTestPaintedRegion,
+  type PaintedRegion,
+} from './director';
+import {
   prepareRenderResources,
   renderCompositionFrame,
   renderHandPaintedSwatch,
 } from './watercolor';
 
+export type { PaintedRegion, PigmentId };
+
 export interface PaintOptions {
-  seedOffset?: number;       // Default 0; incremented on "Repaint"
-  animate?: boolean;         // Default true; false renders complete painting immediately
-  durationMs?: number;       // Default ~2800
+  seedOffset?: number;          // Legacy alias for textureSeedOffset
+  compositionSeed?: number;     // Artist's compositional intention (defaults to analysis.seed)
+  textureSeedOffset?: number;   // Water flow & granulation variation (incremented by "flow water again")
+  animate?: boolean;            // Default true; false renders complete painting immediately
+  durationMs?: number;          // Default ~2800
   onProgress?: (progress: number) => void;
+  onActiveRegionChange?: (region: PaintedRegion | null) => void;
   onComplete?: () => void;
 }
 
 export interface PaintHandle {
   cancel: () => void;
   finishNow: () => void;
+  getRegions: () => readonly PaintedRegion[];
+  getCompositionId: () => CompositionId;
+  hitTestRegion: (normX: number, normY: number) => PaintedRegion | null;
+  setSpotlightRegion: (regionId: string | null) => void;
+}
+
+export interface PostcardOptions {
+  title?: string;
+  dateLabel?: string;
+  compositionSeed?: number;
+  textureSeedOffset?: number;
+  width?: number;
+  height?: number;
 }
 
 const activeHandles = new WeakMap<HTMLCanvasElement, PaintHandle>();
@@ -39,9 +62,30 @@ function cancelActive(canvas: HTMLCanvasElement): void {
 }
 
 /**
- * Paints a wet-on-wet watercolor composition derived from an EmotionAnalysis onto `canvas`.
- * Supports smooth progressive animation via requestAnimationFrame, instant completion (`finishNow`),
- * and leak-free cancellation (`cancel`).
+ * Resolves which PaintedRegion is actively blooming at animation progress `t`.
+ */
+function findActiveRegionAtProgress(
+  regions: readonly PaintedRegion[],
+  progress: number
+): PaintedRegion | null {
+  if (progress <= 0.01 || progress >= 0.99 || regions.length === 0) {
+    return null;
+  }
+  let active: PaintedRegion | null = null;
+  for (const r of regions) {
+    if (progress >= r.startT && progress <= r.endT + 0.08) {
+      if (!active || r.startT >= active.startT) {
+        active = r;
+      }
+    }
+  }
+  return active;
+}
+
+/**
+ * Paints a directed, 6-band Kubelka-Munk watercolor composition derived from `analysis` onto `canvas`.
+ * Returns an explorable `PaintHandle` supporting live region hit-testing, spotlighting, instant
+ * completion (`finishNow`), and leak-free cancellation (`cancel`).
  */
 export function paintEmotion(
   canvas: HTMLCanvasElement,
@@ -50,7 +94,8 @@ export function paintEmotion(
 ): PaintHandle {
   cancelActive(canvas);
 
-  const seedOffset = options.seedOffset ?? 0;
+  const textureSeedOffset = options.textureSeedOffset ?? options.seedOffset ?? 0;
+  const compositionSeed = options.compositionSeed;
   const durationMs = Math.max(0, options.durationMs ?? 2800);
   const shouldAnimate =
     options.animate !== undefined
@@ -60,15 +105,22 @@ export function paintEmotion(
   const metrics = configureCanvasSize(canvas);
   const ctx = canvas.getContext('2d');
 
+  const plan = directComposition(analysis, {
+    compositionSeed,
+    textureSeedOffset,
+  });
+
   if (!ctx) {
-    const noop: PaintHandle = {
+    return {
       cancel: () => undefined,
       finishNow: () => undefined,
+      getRegions: () => plan.regions,
+      getCompositionId: () => plan.compositionId,
+      hitTestRegion: (nx, ny) => hitTestPaintedRegion(plan.regions, nx, ny),
+      setSpotlightRegion: () => undefined,
     };
-    return noop;
   }
 
-  const plan = buildCompositionPlan(analysis, seedOffset);
   const resources = prepareRenderResources(
     plan,
     metrics.logicalWidth,
@@ -79,6 +131,16 @@ export function paintEmotion(
   let rafId: number | null = null;
   let cancelled = false;
   let finished = false;
+  let currentSpotlightId: string | null = null;
+  let lastNotifiedRegionId: string | null = null;
+
+  const emitActiveRegion = (region: PaintedRegion | null): void => {
+    const nextId = region?.id ?? null;
+    if (nextId !== lastNotifiedRegionId) {
+      lastNotifiedRegionId = nextId;
+      options.onActiveRegionChange?.(region);
+    }
+  };
 
   const completeImmediately = (): void => {
     if (cancelled || finished) return;
@@ -87,10 +149,11 @@ export function paintEmotion(
       rafId = null;
     }
     finished = true;
-    renderCompositionFrame(ctx, resources, 1);
+    renderCompositionFrame(ctx, resources, 1, currentSpotlightId);
     if (activeHandles.get(canvas) === handle) {
       activeHandles.delete(canvas);
     }
+    emitActiveRegion(null);
     options.onProgress?.(1);
     options.onComplete?.();
   };
@@ -105,11 +168,30 @@ export function paintEmotion(
     if (activeHandles.get(canvas) === handle) {
       activeHandles.delete(canvas);
     }
+    emitActiveRegion(null);
+  };
+
+  const setSpotlightRegion = (regionId: string | null): void => {
+    if (cancelled) return;
+    const validId =
+      regionId !== null && plan.regions.some((r) => r.id === regionId) ? regionId : null;
+    if (validId === currentSpotlightId && finished) return;
+    currentSpotlightId = validId;
+    if (!finished) {
+      completeImmediately();
+      return;
+    }
+    renderCompositionFrame(ctx, resources, 1, currentSpotlightId);
   };
 
   const handle: PaintHandle = {
     cancel,
     finishNow: completeImmediately,
+    getRegions: () => plan.regions,
+    getCompositionId: () => plan.compositionId,
+    hitTestRegion: (normX: number, normY: number) =>
+      hitTestPaintedRegion(plan.regions, normX, normY),
+    setSpotlightRegion,
   };
 
   if (!shouldAnimate || typeof requestAnimationFrame !== 'function') {
@@ -125,7 +207,8 @@ export function paintEmotion(
     const elapsed = Math.max(0, now - startTime);
     const rawProgress = durationMs > 0 ? Math.min(1, elapsed / durationMs) : 1;
 
-    renderCompositionFrame(ctx, resources, rawProgress);
+    renderCompositionFrame(ctx, resources, rawProgress, null);
+    emitActiveRegion(findActiveRegionAtProgress(plan.regions, rawProgress));
     options.onProgress?.(rawProgress);
 
     if (rawProgress >= 1) {
@@ -134,6 +217,7 @@ export function paintEmotion(
       if (activeHandles.get(canvas) === handle) {
         activeHandles.delete(canvas);
       }
+      emitActiveRegion(null);
       options.onComplete?.();
       return;
     }
@@ -141,8 +225,7 @@ export function paintEmotion(
     rafId = requestAnimationFrame(tick);
   };
 
-  // Paint initial clean cold-press sheet immediately so the canvas is never blank for a frame
-  renderCompositionFrame(ctx, resources, 0);
+  renderCompositionFrame(ctx, resources, 0, null);
   rafId = requestAnimationFrame(tick);
 
   return handle;
@@ -174,13 +257,16 @@ export function getEmotionSwatchColor(emotion: EmotionId): string {
 }
 
 /**
- * Renders a small, organic hand-brushed watercolor pigment dab onto `canvas` with a transparent background.
+ * Renders a small, organic hand-brushed mineral watercolor pigment dab onto `canvas`
+ * with a transparent background. When `pigmentId` is provided, renders that exact
+ * historical mineral pigment so `WHAT I HEARD` matches the painted region 1-to-1.
  */
 export function renderEmotionSwatch(
   canvas: HTMLCanvasElement,
   emotion: EmotionId,
   seed = 0,
-  variantIndex = 0
+  variantIndex = 0,
+  pigmentId?: PigmentId
 ): void {
   cancelActive(canvas);
   const metrics = configureCanvasSize(canvas);
@@ -194,7 +280,8 @@ export function renderEmotionSwatch(
     metrics.logicalHeight,
     metrics.dpr,
     seed,
-    variantIndex
+    variantIndex,
+    pigmentId
   );
 }
 
@@ -239,17 +326,152 @@ export function exportPaintingDataUrl(
     return '';
   }
 
-  const plan = buildCompositionPlan(analysis, seedOffset);
+  const plan = directComposition(analysis, { textureSeedOffset: seedOffset });
   const resources = prepareRenderResources(
     plan,
     metrics.logicalWidth,
     metrics.logicalHeight,
     metrics.dpr
   );
-  renderCompositionFrame(ctx, resources, 1);
+  renderCompositionFrame(ctx, resources, 1, null);
   return offscreen.toDataURL('image/png');
 }
 
+/**
+ * Renders a museum-style archival cotton postcard PNG (thick warm paper mat around the
+ * finished watercolor painting + understated italic title and date beneath).
+ */
+export function exportPostcardDataUrl(
+  analysis: EmotionAnalysis,
+  options: PostcardOptions = {}
+): string {
+  if (typeof document === 'undefined') {
+    return '';
+  }
+  const width = Math.max(400, Math.round(options.width ?? 1400));
+  const height = Math.max(500, Math.round(options.height ?? 1750));
+
+  const card = document.createElement('canvas');
+  card.width = width;
+  card.height = height;
+  const ctx = card.getContext('2d');
+  if (!ctx) {
+    return '';
+  }
+
+  const plan = directComposition(analysis, {
+    compositionSeed: options.compositionSeed,
+    textureSeedOffset: options.textureSeedOffset ?? 0,
+  });
+
+  // 1. Archival warm rag cardstock background
+  drawWatercolorPaper(ctx, width, height, 1, plan.textureSeed + 7);
+
+  // Subtle warm mat frame hairline around outer perimeter
+  const minSide = Math.min(width, height);
+  const outerInset = Math.round(minSide * 0.036);
+  ctx.save();
+  ctx.strokeStyle = 'rgba(115, 102, 88, 0.14)';
+  ctx.lineWidth = Math.max(1, minSide * 0.0014);
+  ctx.strokeRect(outerInset, outerInset, width - outerInset * 2, height - outerInset * 2);
+  ctx.restore();
+
+  // 2. Fit the 4:3 watercolor artwork cleanly inside the inner mat ABOVE a guaranteed caption band
+  //    so title, date, and pigment plate note NEVER clip or touch the hairline at any aspect ratio!
+  const innerTop = outerInset + Math.round(minSide * 0.058);
+  const innerBottom = height - outerInset;
+  const captionBandH = Math.max(Math.round(height * 0.195), Math.round(minSide * 0.215));
+  const sidePad = Math.round(minSide * 0.065);
+  const maxArtW = Math.max(120, width - (outerInset + sidePad) * 2);
+  const maxArtH = Math.max(90, innerBottom - captionBandH - innerTop);
+
+  let artW = maxArtW;
+  let artH = Math.round(artW * 0.75);
+  if (artH > maxArtH) {
+    artH = maxArtH;
+    artW = Math.round(artH * (4 / 3));
+  }
+  const artX = Math.round((width - artW) * 0.5);
+  const artY = innerTop + Math.round((maxArtH - artH) * 0.5);
+
+  const artCanvas = document.createElement('canvas');
+  artCanvas.width = artW;
+  artCanvas.height = artH;
+  const artCtx = artCanvas.getContext('2d');
+  if (artCtx) {
+    const resources = prepareRenderResources(plan, artW, artH, 1);
+    renderCompositionFrame(artCtx, resources, 1, null);
+
+    // Delicate physical shadow + plate-mark hairline around the inset artwork
+    ctx.save();
+    ctx.shadowColor = 'rgba(54, 46, 38, 0.12)';
+    ctx.shadowBlur = Math.round(minSide * 0.02);
+    ctx.shadowOffsetY = Math.round(minSide * 0.008);
+    ctx.drawImage(artCanvas, artX, artY, artW, artH);
+    ctx.restore();
+
+    ctx.save();
+    ctx.strokeStyle = 'rgba(92, 82, 72, 0.14)';
+    ctx.lineWidth = Math.max(1, minSide * 0.0012);
+    ctx.strokeRect(artX, artY, artW, artH);
+    ctx.restore();
+  }
+
+  // 3. Museum-placard italic serif typography centered inside the guaranteed lower caption band
+  const titleText = (options.title ?? analysis.title ?? 'Untitled Day').trim();
+  const dateText = (
+    options.dateLabel ??
+    new Intl.DateTimeFormat('en-US', {
+      month: 'long',
+      day: 'numeric',
+      year: 'numeric',
+    }).format(new Date())
+  ).trim();
+  const pigmentSummary = plan.regions
+    .map((r) => r.pigmentName)
+    .filter((v, i, arr) => arr.indexOf(v) === i)
+    .slice(0, 3)
+    .join(', ');
+
+  const textCenterX = width * 0.5;
+  const captionTop = artY + artH;
+  const availableCaptionH = Math.max(60, innerBottom - captionTop);
+  const titleSize = Math.round(Math.min(minSide * 0.036, availableCaptionH * 0.21));
+  const dateSize = Math.round(Math.max(12, titleSize * 0.49));
+  const noteSize = Math.round(Math.max(11, titleSize * 0.37));
+
+  const lineGap1 = Math.round(titleSize * 1.05);
+  const lineGap2 = Math.round(titleSize * 0.78);
+  const totalTextBlockH = pigmentSummary ? lineGap1 + lineGap2 : lineGap1;
+  const titleY = Math.round(captionTop + (availableCaptionH - totalTextBlockH) * 0.48);
+
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  ctx.font = `italic 400 ${titleSize}px "Newsreader", Georgia, "Times New Roman", serif`;
+  ctx.fillStyle = '#2f2924';
+  ctx.fillText(titleText, textCenterX, titleY, artW * 0.94);
+
+  ctx.font = `italic 400 ${dateSize}px "Newsreader", Georgia, serif`;
+  ctx.fillStyle = '#746a60';
+  ctx.fillText(dateText, textCenterX, titleY + lineGap1, artW * 0.9);
+
+  if (pigmentSummary) {
+    ctx.font = `400 ${noteSize}px "Plus Jakarta Sans", -apple-system, sans-serif`;
+    ctx.fillStyle = '#91867b';
+    ctx.fillText(pigmentSummary, textCenterX, titleY + lineGap1 + lineGap2, artW * 0.9);
+  }
+  ctx.restore();
+
+  return card.toDataURL('image/png');
+}
+
+export {
+  ALL_COMPOSITION_IDS,
+  directComposition,
+  hitTestPaintedRegion,
+} from './director';
 export { buildCompositionPlan, createRng, evaluatePhysicalPigmentThickness } from './watercolor';
 export { ALL_EMOTION_IDS, EMOTION_PALETTES } from './palettes';
 export { getPaperField, samplePaperHeight } from './paper';

@@ -7,7 +7,22 @@ import {
   extractPsycholinguisticProfile,
   lemmatizeCandidates,
 } from './psycholinguistics';
-import type { EmotionAnalysis, EmotionId } from './types';
+import type { CompositionId, EmotionAnalysis, EmotionId } from './types';
+
+const ALL_COMPOSITIONS: CompositionId[] = [
+  'horizon',
+  'ascent',
+  'descent',
+  'collision',
+  'embrace',
+  'solitude',
+  'eruption',
+  'labyrinth',
+  'passage',
+  'constellation',
+  'fracture',
+  'stillness',
+];
 
 const ALL_EMOTIONS: EmotionId[] = [
   'joy',
@@ -90,6 +105,43 @@ function assertValidAnalysis(result: EmotionAnalysis, sourceText: string): void 
   expect(Number.isInteger(result.seed)).toBe(true);
   expect(result.seed).toBeGreaterThan(0);
   expect(result.wordCount).toBeGreaterThanOrEqual(0);
+
+  // v3 experiential invariants
+  const dimKeys = [
+    'energy',
+    'intensity',
+    'control',
+    'connection',
+    'clarity',
+    'conflict',
+    'pace',
+    'resolution',
+    'significance',
+  ] as const;
+  for (const key of dimKeys) {
+    expect(Number.isNaN(result.dimensions[key])).toBe(false);
+    expect(result.dimensions[key]).toBeGreaterThanOrEqual(0);
+    expect(result.dimensions[key]).toBeLessThanOrEqual(1);
+  }
+  expect(result.states.length).toBeGreaterThanOrEqual(1);
+  expect(ALL_COMPOSITIONS).toContain(result.suggestedComposition);
+  expect(result.moments.length).toBeGreaterThanOrEqual(1);
+  expect(result.moments.length).toBeLessThanOrEqual(3);
+  const momentWeightSum = result.moments.reduce((s, m) => s + m.weight, 0);
+  expect(momentWeightSum).toBeCloseTo(1, 3);
+  expect(result.moments.some((m) => m.role === 'dominant')).toBe(true);
+  for (const m of result.moments) {
+    expect(m.headline).not.toMatch(/[\u2014\u2013]/);
+    expect(m.explanation).not.toMatch(/[\u2014\u2013]/);
+    expect(m.position).toBeGreaterThanOrEqual(0);
+    expect(m.position).toBeLessThanOrEqual(1);
+    expect(m.intensity).toBeGreaterThan(0);
+    expect(m.intensity).toBeLessThanOrEqual(1);
+  }
+  if (result.reflectiveQuestion !== undefined) {
+    expect(result.reflectiveQuestion).not.toMatch(/[\u2014\u2013]/);
+    expect(result.reflectiveQuestion.trim().endsWith('?')).toBe(true);
+  }
 }
 
 describe('EMOTION_LABELS', () => {
@@ -266,39 +318,41 @@ describe('graceful edge cases and determinism', () => {
 });
 
 describe('EXAMPLE_DAYS dataset', () => {
-  it('contains 6 varied, dash-free authentic entries that analyze cleanly', () => {
+  it('contains 6 varied, dash-free authentic entries spanning distinct compositions and relationships', () => {
     expect(EXAMPLE_DAYS).toHaveLength(6);
 
-    const expectedPrimaries: Record<string, EmotionId[]> = {
-      'anxious-to-relief': ['calm', 'joy', 'anxiety'],
-      'bittersweet-nostalgia': ['nostalgia', 'melancholy'],
-      'quiet-rain': ['calm'],
-      'electric-excitement': ['excitement', 'joy'],
-      'warm-gratitude': ['gratitude', 'joy'],
-      'weary-frustration': ['frustration', 'melancholy'],
+    const expectedCompositions: Record<string, CompositionId> = {
+      'evening-after-effort': 'passage',
+      'graduation-and-absence': 'ascent',
+      'quiet-reading-alone': 'solitude',
+      'newborn-evening': 'embrace',
+      'furious-argument': 'collision',
+      'stargazing-wonder': 'constellation',
     };
 
+    const seenCompositions = new Set<CompositionId>();
     for (const example of EXAMPLE_DAYS) {
       expect(example.label).not.toMatch(/[\u2014\u2013]/);
       expect(example.text).not.toMatch(/[\u2014\u2013]/);
       const analysis = analyzeJournal(example.text);
       assertValidAnalysis(analysis, example.text);
-      expect(expectedPrimaries[example.id]).toContain(analysis.primary);
-      expect(analysis.emotions.length).toBeGreaterThanOrEqual(2);
+      expect(analysis.suggestedComposition).toBe(expectedCompositions[example.id]);
+      seenCompositions.add(analysis.suggestedComposition);
     }
 
-    // Verify anxious-to-relief specifically captures an opening-to-closing arc shift
-    const shiftExample = EXAMPLE_DAYS.find((e) => e.id === 'anxious-to-relief')!;
-    const shiftAnalysis = analyzeJournal(shiftExample.text);
-    expect(shiftAnalysis.arc[0].emotion).toBe('anxiety');
-    expect(shiftAnalysis.arc[shiftAnalysis.arc.length - 1].valence).toBeGreaterThan(0.2);
+    expect(seenCompositions.size).toBe(6);
 
-    // Ensure Example 1 quotes never start on dangling fragments like "end"
-    for (const emotion of shiftAnalysis.emotions) {
-      if (emotion.quote) {
-        expect(emotion.quote).not.toMatch(/^(end|of|in|at|to|for|from|with|until|up|and)\b/i);
-      }
-    }
+    // Verify graduation example preserves coexisting tension
+    const gradExample = EXAMPLE_DAYS.find((e) => e.id === 'graduation-and-absence')!;
+    const gradAnalysis = analyzeJournal(gradExample.text);
+    expect(gradAnalysis.relationship).toBe('coexisting-tension');
+    expect(gradAnalysis.moments.length).toBe(2);
+
+    // Verify Evening After Effort has zero hallucinated frustration
+    const effortExample = EXAMPLE_DAYS.find((e) => e.id === 'evening-after-effort')!;
+    const effortAnalysis = analyzeJournal(effortExample.text);
+    expect(effortAnalysis.emotions.some((e) => e.id === 'frustration')).toBe(false);
+    expect(effortAnalysis.title).toBe('The Evening After Effort');
   });
 });
 
@@ -515,6 +569,197 @@ describe('psycholinguistic, 3D VAD, implicit imagery, and sarcasm suite', () => 
     expect(liwcPlural.firstPersonPluralRate).toBeGreaterThan(liwcSingular.firstPersonPluralRate);
     expect(liwcSingular.firstPersonSingularRate).toBeGreaterThan(liwcPlural.firstPersonSingularRate);
     expect(liwcSingular.appraisalDominanceShift).toBeLessThan(0);
+  });
+});
+
+describe('v3 experiential intelligence, benchmark scenarios, and ArtistCorrection', () => {
+  it('1. respects strict chronological direction on reversed arc entries', () => {
+    const anxToPeace = analyzeJournal('Anxious morning, peaceful evening.');
+    const peaceToAnx = analyzeJournal('Peaceful morning, anxious evening.');
+
+    assertValidAnalysis(anxToPeace, 'Anxious morning, peaceful evening.');
+    assertValidAnalysis(peaceToAnx, 'Peaceful morning, anxious evening.');
+
+    expect(anxToPeace.relationship).toBe('chronological-shift');
+    expect(peaceToAnx.relationship).toBe('chronological-shift');
+    expect(anxToPeace.arc[0].emotion).toBe('anxiety');
+    expect(anxToPeace.arc[anxToPeace.arc.length - 1].emotion).toBe('calm');
+    expect(peaceToAnx.arc[0].emotion).toBe('calm');
+    expect(peaceToAnx.arc[peaceToAnx.arc.length - 1].emotion).toBe('anxiety');
+
+    // Titles and reflections MUST strictly reflect opposite chronological directions
+    expect(anxToPeace.title).not.toBe(peaceToAnx.title);
+    expect(anxToPeace.reflection).not.toBe(peaceToAnx.reflection);
+    expect(anxToPeace.title).toBe('Storm Clearing Into Stillness');
+    expect(peaceToAnx.title).toBe('Stillness Gathering Into Storm');
+  });
+
+  it('2. never hallucinates frustration or anxiety on exhausted + relaxed entries', () => {
+    const text = 'I am exhausted and relaxed at the same time.';
+    const res = analyzeJournal(text);
+    assertValidAnalysis(res, text);
+
+    expect(res.emotions.some((e) => e.id === 'frustration')).toBe(false);
+    expect(res.emotions.some((e) => e.id === 'anxiety')).toBe(false);
+    expect(res.states).toContain('fatigue');
+    expect(res.states).toContain('contentment');
+    expect(res.relationship).toBe('coexisting-tension');
+    expect(res.reflection.toLowerCase()).not.toContain('irritat');
+    expect(res.reflection.toLowerCase()).not.toContain('frustrat');
+  });
+
+  it('3. differentiates the experience behind identical emotion words (reading alone vs holding newborn)', () => {
+    const readingText = 'I spent a peaceful evening reading a book by myself.';
+    const newbornText = 'I spent a peaceful evening holding my newborn daughter.';
+    const reading = analyzeJournal(readingText);
+    const newborn = analyzeJournal(newbornText);
+
+    assertValidAnalysis(reading, readingText);
+    assertValidAnalysis(newborn, newbornText);
+
+    expect(reading.motifs).toContain('reading-solitude');
+    expect(reading.dimensions.connection).toBeLessThan(0.35);
+    expect(reading.suggestedComposition).toBe('solitude');
+
+    expect(newborn.motifs).toContain('family-warmth');
+    expect(newborn.dimensions.connection).toBeGreaterThan(0.75);
+    expect(newborn.suggestedComposition).toBe('embrace');
+    expect(newborn.title).not.toBe(reading.title);
+  });
+
+  it('4. preserves simultaneous conflicting emotions without dilution (graduation + missing father)', () => {
+    const text = 'Today I graduated, and I wish my father had been alive to see it.';
+    const res = analyzeJournal(text);
+    assertValidAnalysis(res, text);
+
+    expect(res.relationship).toBe('coexisting-tension');
+    expect(res.dimensions.significance).toBeGreaterThanOrEqual(0.8);
+    expect(res.dimensions.conflict).toBeGreaterThanOrEqual(0.7);
+    expect(res.motifs).toContain('achievement-light');
+    expect(res.motifs).toContain('missing-someone');
+
+    const joyMoment = res.moments.find((m) => m.emotion === 'joy' && m.state === 'pride');
+    const griefMoment = res.moments.find((m) => m.emotion === 'melancholy' && m.state === 'grief');
+    expect(joyMoment).toBeDefined();
+    expect(griefMoment).toBeDefined();
+    expect(joyMoment!.intensity).toBeGreaterThanOrEqual(0.8);
+    expect(griefMoment!.intensity).toBeGreaterThanOrEqual(0.8);
+    expect(joyMoment!.weight).toBeGreaterThanOrEqual(0.4);
+    expect(griefMoment!.weight).toBeGreaterThanOrEqual(0.4);
+  });
+
+  it('5. nails the Evening After Effort benchmark with chronological passage and zero invented irritation', () => {
+    const text =
+      'Since morning 9:00 a.m. I was working... I feel a bit exhausted and relaxed as well. I will probably head home now and spend time with family and read.';
+    const res = analyzeJournal(text);
+    assertValidAnalysis(res, text);
+
+    expect(res.suggestedComposition).toBe('passage');
+    expect(res.relationship).toBe('chronological-shift');
+    expect(res.title).toBe('The Evening After Effort');
+    expect(res.emotions.some((e) => e.id === 'frustration')).toBe(false);
+    expect(res.emotions.some((e) => e.id === 'anxiety')).toBe(false);
+    expect(res.motifs).toEqual(expect.arrayContaining(['work-rhythm', 'family-warmth', 'reading-solitude']));
+    expect(res.states).toEqual(expect.arrayContaining(['fatigue', 'contentment']));
+    expect(res.moments.length).toBe(3);
+    expect(res.moments[0].motif).toBe('work-rhythm');
+    expect(res.moments[1].state).toBe('fatigue');
+    expect(res.moments[2].motif).toBe('family-warmth');
+  });
+
+  it('6. applies ArtistCorrection toneShift and emphasizedQuote cleanly', () => {
+    const baseText =
+      'Woke up with knots in my stomach before the presentation. Later everything clicked and I walked home breathing easy and quietly proud.';
+    const base = analyzeJournal(baseText);
+
+    const peaceful = analyzeJournal(baseText, { toneShift: 'more-peaceful' });
+    assertValidAnalysis(peaceful, baseText);
+    expect(peaceful.arousal).toBeLessThan(base.arousal);
+    expect(peaceful.dimensions.conflict).toBeLessThanOrEqual(base.dimensions.conflict);
+
+    const intense = analyzeJournal(baseText, { toneShift: 'more-intense' });
+    assertValidAnalysis(intense, baseText);
+    expect(intense.dimensions.intensity).toBeGreaterThanOrEqual(base.dimensions.intensity);
+
+    const complicated = analyzeJournal(baseText, { toneShift: 'more-complicated' });
+    assertValidAnalysis(complicated, baseText);
+    expect(complicated.dimensions.conflict).toBeGreaterThanOrEqual(base.dimensions.conflict);
+
+    const minimal = analyzeJournal(baseText, { toneShift: 'more-minimal' });
+    assertValidAnalysis(minimal, baseText);
+    expect(minimal.moments).toHaveLength(1);
+    expect(['stillness', 'solitude']).toContain(minimal.suggestedComposition);
+
+    const emphasized = analyzeJournal(baseText, {
+      emphasizedQuote: 'Woke up with knots in my stomach before the presentation',
+    });
+    assertValidAnalysis(emphasized, baseText);
+    expect(emphasized.moments[0].role).toBe('dominant');
+    expect(emphasized.moments[0].emotion).toBe('anxiety');
+    expect(emphasized.moments[0].weight).toBeGreaterThanOrEqual(0.58);
+    expect(emphasized.moments[0].quote).toContain('knots in my stomach');
+  });
+
+  it('7. reaches all 12 structural compositions across contrasting human journal entries', () => {
+    const compositionPrompts: Array<[CompositionId, string]> = [
+      ['stillness', 'Deep rest today, just breathing slowly in a quiet room.'],
+      ['horizon', 'Spent a calm, unhurried afternoon by the ocean watching soft waves roll in at complete peace.'],
+      ['ascent', 'After months of building, everything feels promising and I am hopeful about turning a corner into a fresh start.'],
+      ['descent', 'A heavy sorrow sat in my chest all evening, shoulders slumped in a dark room while my tea went cold.'],
+      ['collision', 'We had a furious argument and I walked out angry and fed up with being talked over.'],
+      ['embrace', 'I spent a peaceful evening holding my newborn daughter.'],
+      ['solitude', 'I spent a peaceful evening reading a book by myself.'],
+      ['eruption', 'Got the call that the residency came through! Heart racing in the best way, buzzing with excitement and thrilled!'],
+      ['labyrinth', 'My mind keeps spiraling with knots in my stomach, paralyzed by uncertainty and overwhelmed by what if thoughts.'],
+      ['passage', 'Anxious morning, peaceful evening.'],
+      ['constellation', 'Stood in awe beneath a breathtaking night sky full of stars and luminous aurora.'],
+      ['fracture', 'Everything shattered today when they broke my trust and we stopped speaking, leaving a clean rift.'],
+    ];
+
+    const reached = new Set<CompositionId>();
+    for (const [expected, text] of compositionPrompts) {
+      const res = analyzeJournal(text);
+      assertValidAnalysis(res, text);
+      expect(res.suggestedComposition).toBe(expected);
+      reached.add(res.suggestedComposition);
+    }
+    expect(reached.size).toBe(12);
+  });
+
+  it('8. regression (#37): classifies betrayal/broken friendship as melancholy/frustration fracture without false gratitude/joy', () => {
+    const text = 'The sudden betrayal split our friendship clean in two, leaving a sharp break nothing could bridge.';
+    const res = analyzeJournal(text);
+    assertValidAnalysis(res, text);
+
+    expect(res.suggestedComposition).toBe('fracture');
+    expect(['melancholy', 'frustration']).toContain(res.primary);
+    expect(res.emotions.some((e) => e.id === 'gratitude')).toBe(false);
+    expect(res.emotions.some((e) => e.id === 'joy')).toBe(false);
+    expect(res.valence).toBeLessThan(-0.35);
+  });
+
+  it('9. regression (#37): classifies heavy sinking grief settling over an empty house as descent without false calm', () => {
+    const text =
+      'A heavy grief settled slowly over me all evening, sinking down like rain into cold soil while the house stayed empty.';
+    const res = analyzeJournal(text);
+    assertValidAnalysis(res, text);
+
+    expect(res.primary).toBe('melancholy');
+    expect(res.suggestedComposition).toBe('descent');
+    expect(res.emotions.some((e) => e.id === 'calm')).toBe(false);
+    expect(res.states).toContain('grief');
+    expect(res.valence).toBeLessThan(-0.4);
+  });
+
+  it('10. regression (#37): classifies serene ocean horizon acceptance as horizon without false intimacy/embrace from "seasons"', () => {
+    const text = 'I watched the flat ocean horizon slowly turn pale silver and accepted that some seasons simply pass.';
+    const res = analyzeJournal(text);
+    assertValidAnalysis(res, text);
+
+    expect(res.primary).toBe('calm');
+    expect(res.suggestedComposition).toBe('horizon');
+    expect(res.states).not.toContain('intimacy');
+    expect(res.dimensions.connection).toBeLessThan(0.55);
   });
 });
 

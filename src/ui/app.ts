@@ -1,25 +1,61 @@
-import type { EmotionAnalysis, EmotionScore } from '../emotion/types';
+import type {
+  ArtistCorrection,
+  CompositionId,
+  EmotionAnalysis,
+  EmotionId,
+} from '../emotion/types';
 import { analyzeJournal } from '../emotion/analyzer';
 import { EXAMPLE_DAYS } from '../emotion/examples';
 import {
   exportPaintingDataUrl,
+  exportPostcardDataUrl,
   getEmotionAmbientColors,
   getEmotionSwatchColor,
+  getPigment,
   paintEmotion,
   renderEmotionSwatch,
   renderEmptyPaper,
+  type PaintedRegion,
   type PaintHandle,
+  type PigmentId,
 } from '../painter/index';
+import { renderMonthCalendar } from './calendar';
 import {
+  exportEntriesBackupJson,
+  importEntriesBackupJson,
   loadEntries,
   removeJournalEntry,
   saveJournalEntry,
+  updateEntryTitle,
   type JournalEntry,
 } from './storage';
 import { createVoiceController, isVoiceInputSupported, type VoiceController } from './voice';
 
 const DEFAULT_AMBIENT_LEFT = 'rgba(182, 168, 198, 0.22)';
 const DEFAULT_AMBIENT_RIGHT = 'rgba(214, 196, 170, 0.20)';
+
+const COMPOSITION_LABELS: Readonly<Record<CompositionId, string>> = {
+  horizon: 'Horizon',
+  ascent: 'Ascent',
+  descent: 'Descent',
+  collision: 'Collision',
+  embrace: 'Embrace',
+  solitude: 'Solitude',
+  eruption: 'Eruption',
+  labyrinth: 'Labyrinth',
+  passage: 'Passage',
+  constellation: 'Constellation',
+  fracture: 'Fracture',
+  stillness: 'Stillness',
+};
+
+type ToneShift = NonNullable<ArtistCorrection['toneShift']>;
+
+const TONE_SHIFT_CHOICES: ReadonlyArray<{ id: ToneShift; label: string }> = [
+  { id: 'more-peaceful', label: 'More peaceful' },
+  { id: 'more-intense', label: 'More intense' },
+  { id: 'more-complicated', label: 'More complicated' },
+];
 
 function getGreetingForHour(hour: number): string {
   if (hour < 12) {
@@ -59,6 +95,18 @@ function formatArchiveDate(isoString: string): string {
       ? { month: 'long', day: 'numeric' }
       : { month: 'short', day: 'numeric', year: 'numeric' },
   ).format(parsed);
+}
+
+function formatPostcardDate(isoString: string): string {
+  const parsed = new Date(isoString);
+  if (Number.isNaN(parsed.getTime())) {
+    return formatLongDate(new Date());
+  }
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'long',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(parsed);
 }
 
 function prefersReducedMotion(): boolean {
@@ -108,6 +156,34 @@ function joinTranscript(base: string, finalBuf: string, interim: string): string
   return parts.join(' ');
 }
 
+function extractUserSentences(text: string): string[] {
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  if (!cleaned) {
+    return [];
+  }
+  const sentences = cleaned
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (sentences.length > 1) {
+    return sentences;
+  }
+  const clauses = cleaned
+    .split(/;\s+|,\s+(?=(?:and|but|though|although|yet|so|while|then)\b)/i)
+    .map((part) => part.trim())
+    .filter((part) => part.length >= 8);
+  return clauses.length > 1 ? clauses : sentences;
+}
+
+function formatSnippetPreview(text: string, maxChars = 92): string {
+  const collapsed = text.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= maxChars) {
+    return collapsed;
+  }
+  const cut = collapsed.slice(0, maxChars).replace(/\s+\S*$/, '');
+  return `${cut || collapsed.slice(0, maxChars)}...`;
+}
+
 function buildMicIcon(): SVGSVGElement {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
@@ -136,6 +212,37 @@ function buildMicIcon(): SVGSVGElement {
   svg.appendChild(stem);
 
   return svg;
+}
+
+function buildPencilIcon(): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 20 20');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.5');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute(
+    'd',
+    'M13.7 3.8a1.8 1.8 0 0 1 2.5 2.5L7.1 15.4 3.5 16.5l1.1-3.6 9.1-9.1z',
+  );
+  svg.appendChild(path);
+  return svg;
+}
+
+interface HeardDisplayItem {
+  regionId: string | null;
+  emotion: EmotionId;
+  headline: string;
+  explanation: string;
+  quote: string;
+  pigmentId?: PigmentId;
+  pigmentName?: string;
+  visualRationale?: string;
 }
 
 export function mountJournalApp(root: HTMLElement): () => void {
@@ -186,6 +293,26 @@ export function mountJournalApp(root: HTMLElement): () => void {
   promptEl.textContent =
     "Ramble about it, the good parts and the messy parts. I'll listen for what you felt and paint it for you.";
   header.appendChild(promptEl);
+
+  // Compact collapsed bar shown in immersive gallery view after painting
+  const wordsSummaryBar = document.createElement('div');
+  wordsSummaryBar.className = 'words-summary-bar';
+  wordsSummaryBar.id = 'words-summary-bar';
+  wordsSummaryBar.hidden = true;
+  column.appendChild(wordsSummaryBar);
+
+  const wordsPreview = document.createElement('p');
+  wordsPreview.className = 'words-preview';
+  wordsPreview.id = 'words-preview';
+  wordsSummaryBar.appendChild(wordsPreview);
+
+  const editWordsButton = document.createElement('button');
+  editWordsButton.type = 'button';
+  editWordsButton.id = 'edit-words-button';
+  editWordsButton.className = 'quiet-action words-toggle-btn';
+  editWordsButton.setAttribute('aria-expanded', 'false');
+  editWordsButton.textContent = 'Edit your words';
+  wordsSummaryBar.appendChild(editWordsButton);
 
   // Form & lined notebook textarea
   const form = document.createElement('form');
@@ -248,7 +375,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
   exampleButton.textContent = 'or try an example day';
   actionRow.appendChild(exampleButton);
 
-  // Framed watercolor canvas & below-the-painting "WHAT I HEARD" reflection
+  // Framed watercolor canvas & below-the-painting reflection
   const paintingStage = document.createElement('figure');
   paintingStage.className = 'painting-stage';
   paintingStage.id = 'painting-stage';
@@ -263,8 +390,8 @@ export function mountJournalApp(root: HTMLElement): () => void {
   const canvas = document.createElement('canvas');
   canvas.id = 'painting-canvas';
   canvas.className = 'painting-canvas';
-  canvas.width = 660;
-  canvas.height = 495;
+  canvas.width = 680;
+  canvas.height = 510;
   canvas.setAttribute('role', 'img');
   canvas.setAttribute(
     'aria-label',
@@ -272,16 +399,94 @@ export function mountJournalApp(root: HTMLElement): () => void {
   );
   canvasFrame.appendChild(canvas);
 
+  // Synced live caption / subtle tap instruction beneath canvas
+  const canvasCaption = document.createElement('p');
+  canvasCaption.className = 'canvas-caption';
+  canvasCaption.id = 'canvas-caption';
+  canvasCaption.hidden = true;
+  paintingStage.appendChild(canvasCaption);
+
+  // Explorable region inspector (appears when tapping/hovering a painted region)
+  const regionInspector = document.createElement('div');
+  regionInspector.className = 'region-inspector';
+  regionInspector.id = 'region-inspector';
+  regionInspector.hidden = true;
+  paintingStage.appendChild(regionInspector);
+
+  const inspectorQuote = document.createElement('p');
+  inspectorQuote.className = 'inspector-quote';
+  inspectorQuote.id = 'inspector-quote';
+  regionInspector.appendChild(inspectorQuote);
+
+  const inspectorRationale = document.createElement('p');
+  inspectorRationale.className = 'inspector-rationale';
+  inspectorRationale.id = 'inspector-rationale';
+  regionInspector.appendChild(inspectorRationale);
+
+  const inspectorFooter = document.createElement('div');
+  inspectorFooter.className = 'inspector-footer';
+  regionInspector.appendChild(inspectorFooter);
+
+  const inspectorPigment = document.createElement('span');
+  inspectorPigment.className = 'inspector-pigment';
+  inspectorFooter.appendChild(inspectorPigment);
+
+  const inspectorPigmentDot = document.createElement('span');
+  inspectorPigmentDot.className = 'pigment-dot';
+  inspectorPigmentDot.setAttribute('aria-hidden', 'true');
+  inspectorPigment.appendChild(inspectorPigmentDot);
+
+  const inspectorPigmentName = document.createElement('span');
+  inspectorPigmentName.id = 'inspector-pigment-name';
+  inspectorPigment.appendChild(inspectorPigmentName);
+
+  const clearSpotlightButton = document.createElement('button');
+  clearSpotlightButton.type = 'button';
+  clearSpotlightButton.id = 'clear-spotlight-button';
+  clearSpotlightButton.className = 'quiet-action inspector-clear-btn';
+  clearSpotlightButton.textContent = 'Show full painting';
+  inspectorFooter.appendChild(clearSpotlightButton);
+
   const placard = document.createElement('figcaption');
   placard.className = 'placard';
   placard.id = 'placard';
   placard.hidden = true;
   paintingStage.appendChild(placard);
 
-  const placardTitle = document.createElement('h2');
-  placardTitle.className = 'placard-title';
-  placardTitle.id = 'placard-title';
-  placard.appendChild(placardTitle);
+  // Editable italic title
+  const titleWrap = document.createElement('div');
+  titleWrap.className = 'placard-title-wrap';
+  placard.appendChild(titleWrap);
+
+  const placardTitleHeading = document.createElement('h2');
+  placardTitleHeading.className = 'placard-title';
+  placardTitleHeading.id = 'placard-title';
+  titleWrap.appendChild(placardTitleHeading);
+
+  const titleEditButton = document.createElement('button');
+  titleEditButton.type = 'button';
+  titleEditButton.id = 'placard-title-btn';
+  titleEditButton.className = 'placard-title-btn';
+  placardTitleHeading.appendChild(titleEditButton);
+
+  const titleTextSpan = document.createElement('span');
+  titleTextSpan.id = 'placard-title-text';
+  titleEditButton.appendChild(titleTextSpan);
+
+  const titlePencilWrap = document.createElement('span');
+  titlePencilWrap.className = 'placard-title-pencil';
+  titlePencilWrap.setAttribute('aria-hidden', 'true');
+  titlePencilWrap.appendChild(buildPencilIcon());
+  titleEditButton.appendChild(titlePencilWrap);
+
+  const titleInput = document.createElement('input');
+  titleInput.type = 'text';
+  titleInput.id = 'placard-title-input';
+  titleInput.className = 'placard-title-input';
+  titleInput.maxLength = 90;
+  titleInput.setAttribute('aria-label', 'Edit painting title');
+  titleInput.hidden = true;
+  titleWrap.appendChild(titleInput);
 
   const placardReflection = document.createElement('p');
   placardReflection.className = 'placard-reflection';
@@ -301,6 +506,84 @@ export function mountJournalApp(root: HTMLElement): () => void {
   heardList.setAttribute('aria-labelledby', 'heard-label');
   placard.appendChild(heardList);
 
+  // Quiet contemplative reflective question
+  const reflectiveQuestion = document.createElement('p');
+  reflectiveQuestion.className = 'reflective-question';
+  reflectiveQuestion.id = 'reflective-question';
+  reflectiveQuestion.hidden = true;
+  placard.appendChild(reflectiveQuestion);
+
+  // "Did I understand your day?" gentle artist correction
+  const correctionSection = document.createElement('div');
+  correctionSection.className = 'correction-section';
+  correctionSection.id = 'correction-section';
+  placard.appendChild(correctionSection);
+
+  const correctionRow = document.createElement('div');
+  correctionRow.className = 'correction-row';
+  correctionSection.appendChild(correctionRow);
+
+  const correctionLabel = document.createElement('span');
+  correctionLabel.className = 'correction-label';
+  correctionLabel.textContent = 'Did I understand your day?';
+  correctionRow.appendChild(correctionLabel);
+
+  const correctionControls = document.createElement('div');
+  correctionControls.className = 'correction-controls';
+  correctionRow.appendChild(correctionControls);
+
+  const yesRightButton = document.createElement('button');
+  yesRightButton.type = 'button';
+  yesRightButton.id = 'correction-yes';
+  yesRightButton.className = 'quiet-action correction-choice';
+  yesRightButton.setAttribute('aria-pressed', 'false');
+  yesRightButton.textContent = 'Yes, this feels right';
+  correctionControls.appendChild(yesRightButton);
+
+  const toneButtons = new Map<ToneShift, HTMLButtonElement>();
+  for (const choice of TONE_SHIFT_CHOICES) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = `correction-${choice.id}`;
+    btn.className = 'quiet-action correction-choice';
+    btn.dataset.toneShift = choice.id;
+    btn.setAttribute('aria-pressed', 'false');
+    btn.textContent = choice.label;
+    correctionControls.appendChild(btn);
+    toneButtons.set(choice.id, btn);
+  }
+
+  const emphasizeToggleButton = document.createElement('button');
+  emphasizeToggleButton.type = 'button';
+  emphasizeToggleButton.id = 'correction-emphasize';
+  emphasizeToggleButton.className = 'quiet-action correction-choice';
+  emphasizeToggleButton.setAttribute('aria-expanded', 'false');
+  emphasizeToggleButton.textContent = 'Emphasize a sentence';
+  correctionControls.appendChild(emphasizeToggleButton);
+
+  const resetCorrectionButton = document.createElement('button');
+  resetCorrectionButton.type = 'button';
+  resetCorrectionButton.id = 'correction-reset';
+  resetCorrectionButton.className = 'quiet-action correction-reset';
+  resetCorrectionButton.textContent = 'Reset lens';
+  resetCorrectionButton.hidden = true;
+  correctionControls.appendChild(resetCorrectionButton);
+
+  const correctionAck = document.createElement('p');
+  correctionAck.className = 'correction-ack';
+  correctionAck.id = 'correction-ack';
+  correctionAck.hidden = true;
+  correctionSection.appendChild(correctionAck);
+
+  const sentencePicker = document.createElement('ul');
+  sentencePicker.className = 'sentence-picker';
+  sentencePicker.id = 'sentence-picker';
+  sentencePicker.setAttribute('role', 'list');
+  sentencePicker.setAttribute('aria-label', 'Choose a sentence to emphasize');
+  sentencePicker.hidden = true;
+  correctionSection.appendChild(sentencePicker);
+
+  // Upgraded artwork action bar
   const placardActions = document.createElement('div');
   placardActions.className = 'placard-actions';
   placard.appendChild(placardActions);
@@ -321,8 +604,22 @@ export function mountJournalApp(root: HTMLElement): () => void {
   downloadButton.type = 'button';
   downloadButton.id = 'download-button';
   downloadButton.className = 'quiet-action';
-  downloadButton.textContent = 'download it';
+  downloadButton.textContent = 'download artwork';
   secondaryActions.appendChild(downloadButton);
+
+  const postcardButton = document.createElement('button');
+  postcardButton.type = 'button';
+  postcardButton.id = 'postcard-button';
+  postcardButton.className = 'quiet-action';
+  postcardButton.textContent = 'dated postcard';
+  secondaryActions.appendChild(postcardButton);
+
+  const flowWaterButton = document.createElement('button');
+  flowWaterButton.type = 'button';
+  flowWaterButton.id = 'flow-water-button';
+  flowWaterButton.className = 'quiet-action';
+  flowWaterButton.textContent = 'flow water again';
+  secondaryActions.appendChild(flowWaterButton);
 
   const replayButton = document.createElement('button');
   replayButton.type = 'button';
@@ -338,25 +635,116 @@ export function mountJournalApp(root: HTMLElement): () => void {
   anotherButton.textContent = 'write another day';
   secondaryActions.appendChild(anotherButton);
 
-  // Past Days gallery section below the fold
+  // Past Days archive below the fold: Gallery + Month calendar + Privacy/JSON backup
   const gallerySection = document.createElement('section');
   gallerySection.className = 'gallery-section';
   gallerySection.id = 'gallery-section';
   gallerySection.hidden = true;
   main.appendChild(gallerySection);
 
+  const galleryHeader = document.createElement('div');
+  galleryHeader.className = 'gallery-header';
+  gallerySection.appendChild(galleryHeader);
+
   const galleryHeading = document.createElement('h2');
   galleryHeading.className = 'gallery-heading';
   galleryHeading.id = 'gallery-heading';
   galleryHeading.textContent = 'Past days';
-  gallerySection.appendChild(galleryHeading);
+  galleryHeader.appendChild(galleryHeading);
+
+  const tablist = document.createElement('div');
+  tablist.className = 'segmented-tabs';
+  tablist.setAttribute('role', 'tablist');
+  tablist.setAttribute('aria-label', 'Past days view');
+  galleryHeader.appendChild(tablist);
+
+  const galleryTab = document.createElement('button');
+  galleryTab.type = 'button';
+  galleryTab.id = 'tab-gallery';
+  galleryTab.className = 'segmented-tab';
+  galleryTab.setAttribute('role', 'tab');
+  galleryTab.setAttribute('aria-selected', 'true');
+  galleryTab.tabIndex = 0;
+  galleryTab.textContent = 'Gallery';
+  tablist.appendChild(galleryTab);
+
+  const calendarTab = document.createElement('button');
+  calendarTab.type = 'button';
+  calendarTab.id = 'tab-calendar';
+  calendarTab.className = 'segmented-tab';
+  calendarTab.setAttribute('role', 'tab');
+  calendarTab.setAttribute('aria-selected', 'false');
+  calendarTab.tabIndex = -1;
+  calendarTab.textContent = 'Month calendar';
+  tablist.appendChild(calendarTab);
+
+  const galleryPanel = document.createElement('div');
+  galleryPanel.id = 'panel-gallery';
+  galleryPanel.setAttribute('role', 'tabpanel');
+  galleryPanel.setAttribute('aria-labelledby', 'tab-gallery');
+  gallerySection.appendChild(galleryPanel);
 
   const galleryGrid = document.createElement('ul');
   galleryGrid.className = 'gallery-grid';
   galleryGrid.id = 'gallery-grid';
   galleryGrid.setAttribute('role', 'list');
   galleryGrid.setAttribute('aria-labelledby', 'gallery-heading');
-  gallerySection.appendChild(galleryGrid);
+  galleryPanel.appendChild(galleryGrid);
+
+  const calendarPanel = document.createElement('div');
+  calendarPanel.id = 'panel-calendar';
+  calendarPanel.setAttribute('role', 'tabpanel');
+  calendarPanel.setAttribute('aria-labelledby', 'tab-calendar');
+  calendarPanel.hidden = true;
+  gallerySection.appendChild(calendarPanel);
+
+  const calendarInner = document.createElement('div');
+  calendarInner.className = 'calendar-wrap';
+  calendarInner.id = 'calendar-wrap';
+  calendarPanel.appendChild(calendarInner);
+
+  // Quiet privacy & JSON backup footer inside Past days
+  const archiveFooter = document.createElement('footer');
+  archiveFooter.className = 'archive-footer';
+  gallerySection.appendChild(archiveFooter);
+
+  const privacyNote = document.createElement('p');
+  privacyNote.className = 'privacy-note';
+  privacyNote.textContent =
+    'Stored privately in your browser only. Nothing leaves your device.';
+  archiveFooter.appendChild(privacyNote);
+
+  const backupActions = document.createElement('div');
+  backupActions.className = 'backup-actions';
+  archiveFooter.appendChild(backupActions);
+
+  const exportBackupButton = document.createElement('button');
+  exportBackupButton.type = 'button';
+  exportBackupButton.id = 'export-backup-button';
+  exportBackupButton.className = 'quiet-action';
+  exportBackupButton.textContent = 'Export backup (JSON)';
+  backupActions.appendChild(exportBackupButton);
+
+  const importBackupButton = document.createElement('button');
+  importBackupButton.type = 'button';
+  importBackupButton.id = 'import-backup-button';
+  importBackupButton.className = 'quiet-action';
+  importBackupButton.textContent = 'Import backup';
+  backupActions.appendChild(importBackupButton);
+
+  const importFileInput = document.createElement('input');
+  importFileInput.type = 'file';
+  importFileInput.id = 'import-backup-input';
+  importFileInput.accept = 'application/json,.json';
+  importFileInput.className = 'visually-hidden';
+  importFileInput.setAttribute('aria-label', 'Import journal JSON backup');
+  backupActions.appendChild(importFileInput);
+
+  const backupStatus = document.createElement('p');
+  backupStatus.className = 'backup-status';
+  backupStatus.id = 'backup-status';
+  backupStatus.hidden = true;
+  archiveFooter.appendChild(backupStatus);
 
   // Single centralized polite live region
   const liveStatus = document.createElement('div');
@@ -370,11 +758,32 @@ export function mountJournalApp(root: HTMLElement): () => void {
   let entries: JournalEntry[] = loadEntries();
   let currentText = '';
   let currentAnalysis: EmotionAnalysis | null = null;
-  let currentSeedOffset = 0;
+  let currentTextureSeedOffset = 0;
+  let currentCustomTitle: string | undefined;
+  let currentCorrection: ArtistCorrection | undefined;
+  let currentEntryDateIso = new Date().toISOString();
   let activeEntryId: string | null = null;
   let isKept = false;
   let isPainting = false;
-  let activeHandle: PaintHandle | null = null;
+  let isImmersive = false;
+  let isEditorExpanded = true;
+  let isEditingTitle = false;
+  let isSentencePickerOpen = false;
+  let hasAcknowledgedUnderstanding = false;
+
+  let currentPaintHandle: PaintHandle | null = null;
+  let currentRegions: readonly PaintedRegion[] = [];
+  let pinnedRegionId: string | null = null;
+  let hoveredRegionId: string | null = null;
+
+  let activeArchiveTab: 'gallery' | 'calendar' = 'gallery';
+  const initialCalDate =
+    entries.length > 0 && !Number.isNaN(Date.parse(entries[0].createdAt))
+      ? new Date(entries[0].createdAt)
+      : new Date();
+  let calendarYear = initialCalDate.getFullYear();
+  let calendarMonth = initialCalDate.getMonth();
+
   let exampleCursor = 0;
   let announceTimer: number | null = null;
   let lastCanvasWidth = 0;
@@ -382,6 +791,13 @@ export function mountJournalApp(root: HTMLElement): () => void {
   let voiceBaseText = '';
   let voiceFinalBuffer = '';
   let voiceController: VoiceController | null = null;
+
+  const getDisplayTitle = (): string => {
+    if (currentCustomTitle && currentCustomTitle.trim().length > 0) {
+      return currentCustomTitle.trim();
+    }
+    return currentAnalysis?.title ?? 'Untitled Day';
+  };
 
   const announce = (message: string): void => {
     if (announceTimer !== null) {
@@ -404,6 +820,16 @@ export function mountJournalApp(root: HTMLElement): () => void {
     }
   };
 
+  const setBackupStatus = (message: string | null): void => {
+    if (message) {
+      backupStatus.textContent = message;
+      backupStatus.hidden = false;
+    } else {
+      backupStatus.textContent = '';
+      backupStatus.hidden = true;
+    }
+  };
+
   const setAmbientForAnalysis = (analysis: EmotionAnalysis | null): void => {
     if (!analysis) {
       document.documentElement.style.setProperty('--ambient-left', DEFAULT_AMBIENT_LEFT);
@@ -415,6 +841,23 @@ export function mountJournalApp(root: HTMLElement): () => void {
     document.documentElement.style.setProperty('--ambient-left', left);
     document.documentElement.style.setProperty('--ambient-right', right);
     ambientWash.classList.add('is-painted');
+  };
+
+  const syncImmersiveLayout = (): void => {
+    column.classList.toggle('is-immersive', isImmersive);
+    if (!isImmersive) {
+      wordsSummaryBar.hidden = true;
+      form.hidden = false;
+      promptEl.hidden = false;
+      return;
+    }
+
+    wordsSummaryBar.hidden = false;
+    wordsPreview.textContent = `\u201C${formatSnippetPreview(currentText)}\u201D`;
+    form.hidden = !isEditorExpanded;
+    promptEl.hidden = !isEditorExpanded;
+    editWordsButton.setAttribute('aria-expanded', isEditorExpanded ? 'true' : 'false');
+    editWordsButton.textContent = isEditorExpanded ? 'Hide words' : 'Edit your words';
   };
 
   const updateKeepButtonUi = (): void => {
@@ -429,64 +872,300 @@ export function mountJournalApp(root: HTMLElement): () => void {
     }
   };
 
-  const renderHeardItems = (analysis: EmotionAnalysis, seedOffset: number): void => {
-    heardList.replaceChildren();
+  const updateTitleDisplay = (): void => {
+    const title = getDisplayTitle();
+    titleTextSpan.textContent = title;
+    titleEditButton.setAttribute('aria-label', `Edit painting title: ${title}`);
+    titleInput.value = title;
+  };
 
-    analysis.emotions.forEach((score: EmotionScore, index: number) => {
+  const updateCorrectionUi = (): void => {
+    const activeTone = currentCorrection?.toneShift;
+    for (const [tone, btn] of toneButtons.entries()) {
+      const active = activeTone === tone;
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      btn.classList.toggle('is-active', active);
+    }
+
+    yesRightButton.setAttribute('aria-pressed', hasAcknowledgedUnderstanding ? 'true' : 'false');
+    yesRightButton.classList.toggle('is-active', hasAcknowledgedUnderstanding);
+
+    const hasCorrection = Boolean(
+      currentCorrection?.toneShift || currentCorrection?.emphasizedQuote,
+    );
+    resetCorrectionButton.hidden = !hasCorrection;
+
+    emphasizeToggleButton.setAttribute(
+      'aria-expanded',
+      isSentencePickerOpen ? 'true' : 'false',
+    );
+    emphasizeToggleButton.classList.toggle(
+      'is-active',
+      Boolean(currentCorrection?.emphasizedQuote),
+    );
+
+    if (hasAcknowledgedUnderstanding) {
+      correctionAck.textContent = 'Glad it resonated with your day.';
+      correctionAck.hidden = false;
+    } else if (currentCorrection?.emphasizedQuote) {
+      correctionAck.textContent = `Emphasizing \u201C${formatSnippetPreview(currentCorrection.emphasizedQuote, 72)}\u201D.`;
+      correctionAck.hidden = false;
+    } else {
+      correctionAck.textContent = '';
+      correctionAck.hidden = true;
+    }
+
+    if (!isSentencePickerOpen || !currentText) {
+      sentencePicker.hidden = true;
+      sentencePicker.replaceChildren();
+      return;
+    }
+
+    const sentences = extractUserSentences(currentText);
+    sentencePicker.replaceChildren();
+    sentencePicker.hidden = sentences.length === 0;
+
+    for (const sentence of sentences) {
+      const li = document.createElement('li');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'sentence-option';
+      const selected = currentCorrection?.emphasizedQuote === sentence;
+      btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+      btn.classList.toggle('is-selected', selected);
+      btn.textContent = `\u201C${sentence}\u201D`;
+      btn.addEventListener('click', () => {
+        const nextQuote =
+          currentCorrection?.emphasizedQuote === sentence ? undefined : sentence;
+        applyCorrection({
+          toneShift: currentCorrection?.toneShift,
+          emphasizedQuote: nextQuote,
+        });
+      });
+      li.appendChild(btn);
+      sentencePicker.appendChild(li);
+    }
+  };
+
+  const updateRegionSpotlightUi = (): void => {
+    const activeId = pinnedRegionId ?? hoveredRegionId;
+    if (currentPaintHandle && !isPainting) {
+      currentPaintHandle.setSpotlightRegion(activeId);
+    }
+
+    const activeRegion =
+      activeId !== null
+        ? currentRegions.find((region) => region.id === activeId) ?? null
+        : null;
+
+    // Highlight reciprocal row inside WHAT I HEARD
+    const triggerButtons = heardList.querySelectorAll<HTMLButtonElement>('.heard-trigger');
+    triggerButtons.forEach((btn) => {
+      const id = btn.dataset.regionId || null;
+      const isActive = id !== null && id === activeId;
+      const isPinned = id !== null && id === pinnedRegionId;
+      btn.classList.toggle('is-spotlighted', isActive);
+      btn.setAttribute('aria-pressed', isPinned ? 'true' : 'false');
+    });
+
+    if (activeRegion && !isPainting) {
+      inspectorQuote.textContent = activeRegion.quote
+        ? `\u201C${activeRegion.quote}\u201D`
+        : activeRegion.headline;
+      inspectorRationale.textContent = activeRegion.visualRationale;
+      const pigment = getPigment(activeRegion.pigmentId);
+      inspectorPigmentDot.style.backgroundColor = pigment
+        ? `rgb(${pigment.previewRgb.r}, ${pigment.previewRgb.g}, ${pigment.previewRgb.b})`
+        : getEmotionSwatchColor(activeRegion.emotion);
+      inspectorPigmentName.textContent = activeRegion.pigmentName;
+      clearSpotlightButton.hidden = pinnedRegionId === null;
+      regionInspector.hidden = false;
+    } else {
+      regionInspector.hidden = true;
+    }
+
+    if (!isPainting && currentRegions.length > 0) {
+      canvasCaption.hidden = false;
+      canvasCaption.classList.remove('is-live-quote');
+      canvasCaption.textContent =
+        pinnedRegionId !== null
+          ? 'Press Escape or click empty paper to return to the full painting'
+          : 'Tap any region of the painting to read the words behind it';
+    }
+  };
+
+  const clearSpotlight = (announceChange = false): void => {
+    if (pinnedRegionId === null && hoveredRegionId === null) {
+      return;
+    }
+    pinnedRegionId = null;
+    hoveredRegionId = null;
+    updateRegionSpotlightUi();
+    if (announceChange) {
+      announce('Showing full painting.');
+    }
+  };
+
+  const toggleRegionPin = (region: PaintedRegion): void => {
+    if (isPainting && currentPaintHandle) {
+      currentPaintHandle.finishNow();
+    }
+    if (pinnedRegionId === region.id) {
+      pinnedRegionId = null;
+      hoveredRegionId = null;
+      updateRegionSpotlightUi();
+      announce('Showing full painting.');
+    } else {
+      pinnedRegionId = region.id;
+      hoveredRegionId = null;
+      updateRegionSpotlightUi();
+      announce(`Spotlighting ${region.headline}. ${region.visualRationale}`);
+    }
+  };
+
+  const buildHeardDisplayItems = (
+    analysis: EmotionAnalysis,
+    regions: readonly PaintedRegion[],
+  ): HeardDisplayItem[] => {
+    if (regions.length > 0) {
+      return regions.map((region) => ({
+        regionId: region.id,
+        emotion: region.emotion,
+        headline: region.headline,
+        explanation: region.explanation,
+        quote: region.quote,
+        pigmentId: region.pigmentId,
+        pigmentName: region.pigmentName,
+        visualRationale: region.visualRationale,
+      }));
+    }
+    if (analysis.moments && analysis.moments.length > 0) {
+      return analysis.moments.map((moment) => ({
+        regionId: null,
+        emotion: moment.emotion,
+        headline: moment.headline,
+        explanation: moment.explanation,
+        quote: moment.quote,
+      }));
+    }
+    return analysis.emotions.map((score) => ({
+      regionId: null,
+      emotion: score.id,
+      headline: score.headline || score.label,
+      explanation: score.explanation,
+      quote: score.quote ?? '',
+    }));
+  };
+
+  const renderHeardItems = (
+    analysis: EmotionAnalysis,
+    regions: readonly PaintedRegion[],
+    textureSeedOffset: number,
+  ): void => {
+    heardList.replaceChildren();
+    const items = buildHeardDisplayItems(analysis, regions);
+
+    items.forEach((item, index) => {
       const li = document.createElement('li');
       li.className = 'heard-item';
+
+      const trigger = document.createElement('button');
+      trigger.type = 'button';
+      trigger.className = 'heard-trigger';
+      if (item.regionId) {
+        trigger.dataset.regionId = item.regionId;
+      }
+      trigger.setAttribute('aria-pressed', 'false');
+      li.appendChild(trigger);
 
       const swatchCanvas = document.createElement('canvas');
       swatchCanvas.className = 'heard-swatch';
       swatchCanvas.width = 44;
       swatchCanvas.height = 44;
       swatchCanvas.setAttribute('aria-hidden', 'true');
-      li.appendChild(swatchCanvas);
+      trigger.appendChild(swatchCanvas);
 
-      const copy = document.createElement('div');
+      const copy = document.createElement('span');
       copy.className = 'heard-copy';
 
-      const headline = document.createElement('p');
+      const headline = document.createElement('span');
       headline.className = 'heard-headline';
-      headline.textContent = score.headline || score.label;
+      headline.textContent = item.headline;
       copy.appendChild(headline);
 
-      if (score.explanation) {
-        const explanation = document.createElement('p');
+      if (item.explanation) {
+        const explanation = document.createElement('span');
         explanation.className = 'heard-explanation';
-        explanation.textContent = score.explanation;
+        explanation.textContent = item.explanation;
         copy.appendChild(explanation);
       }
 
-      const trimmedQuote = score.quote?.trim();
+      const trimmedQuote = item.quote.trim();
       if (trimmedQuote) {
-        const quote = document.createElement('p');
+        const quote = document.createElement('span');
         quote.className = 'heard-quote';
         quote.textContent = `\u201C${trimmedQuote}\u201D`;
         copy.appendChild(quote);
       }
 
-      li.appendChild(copy);
+      trigger.appendChild(copy);
       heardList.appendChild(li);
 
-      renderEmotionSwatch(swatchCanvas, score.id, analysis.seed + seedOffset, index);
+      renderEmotionSwatch(
+        swatchCanvas,
+        item.emotion,
+        analysis.seed + textureSeedOffset,
+        index,
+        item.pigmentId,
+      );
+
+      if (item.regionId) {
+        const matchedRegion = regions.find((r) => r.id === item.regionId) ?? null;
+        if (matchedRegion) {
+          trigger.addEventListener('click', () => {
+            toggleRegionPin(matchedRegion);
+          });
+          trigger.addEventListener('pointerenter', (ev) => {
+            if (ev.pointerType === 'mouse' && pinnedRegionId === null && !isPainting) {
+              hoveredRegionId = matchedRegion.id;
+              updateRegionSpotlightUi();
+            }
+          });
+          trigger.addEventListener('pointerleave', (ev) => {
+            if (ev.pointerType === 'mouse' && pinnedRegionId === null && !isPainting) {
+              hoveredRegionId = null;
+              updateRegionSpotlightUi();
+            }
+          });
+        }
+      }
     });
   };
 
   const updatePlacard = (
     analysis: EmotionAnalysis,
-    seedOffset: number,
+    regions: readonly PaintedRegion[],
+    textureSeedOffset: number,
     animateReveal: boolean,
   ): void => {
-    placardTitle.textContent = analysis.title;
+    updateTitleDisplay();
     placardReflection.textContent = analysis.reflection;
     updateKeepButtonUi();
 
+    if (analysis.reflectiveQuestion && analysis.reflectiveQuestion.trim().length > 0) {
+      reflectiveQuestion.textContent = analysis.reflectiveQuestion.trim();
+      reflectiveQuestion.hidden = false;
+    } else {
+      reflectiveQuestion.textContent = '';
+      reflectiveQuestion.hidden = true;
+    }
+
+    updateCorrectionUi();
+
     placard.hidden = false;
     placard.classList.remove('is-entering');
-    renderHeardItems(analysis, seedOffset);
+    renderHeardItems(analysis, regions, textureSeedOffset);
     if (animateReveal) {
-      // Trigger CSS entrance animation cleanly on new reveal
       void placard.offsetWidth;
       placard.classList.add('is-entering');
     }
@@ -502,57 +1181,133 @@ export function mountJournalApp(root: HTMLElement): () => void {
   const paintOnMainCanvas = (
     text: string,
     analysis: EmotionAnalysis,
-    seedOffset: number,
-    options: { animate: boolean; kept: boolean; revealPlacardAnimation?: boolean },
+    textureSeedOffset: number,
+    options: {
+      animate: boolean;
+      kept: boolean;
+      revealPlacardAnimation?: boolean;
+      collapseEditor?: boolean;
+    },
   ): void => {
-    if (activeHandle) {
-      activeHandle.cancel();
-      activeHandle = null;
+    if (currentPaintHandle) {
+      currentPaintHandle.cancel();
+      currentPaintHandle = null;
     }
 
     currentText = text;
     currentAnalysis = analysis;
-    currentSeedOffset = seedOffset;
+    currentTextureSeedOffset = textureSeedOffset;
     isKept = options.kept;
+    pinnedRegionId = null;
+    hoveredRegionId = null;
+    regionInspector.hidden = true;
 
+    isImmersive = true;
+    if (options.collapseEditor !== false) {
+      isEditorExpanded = false;
+    }
+    syncImmersiveLayout();
     setAmbientForAnalysis(analysis);
-    updatePlacard(analysis, seedOffset, options.revealPlacardAnimation ?? true);
 
     const emotionSummary = analysis.emotions.map((item) => item.label.toLowerCase()).join(', ');
     canvas.setAttribute(
       'aria-label',
-      `Watercolor painting titled ${analysis.title}, expressing ${emotionSummary}.`,
+      `Watercolor painting titled ${getDisplayTitle()}, expressing ${emotionSummary}.`,
     );
 
-    lastCanvasWidth = canvas.getBoundingClientRect().width || 660;
-
+    lastCanvasWidth = canvas.getBoundingClientRect().width || 680;
     const shouldAnimate = options.animate && !prefersReducedMotion();
 
     if (shouldAnimate) {
       setPaintingBusy(true);
-      activeHandle = paintEmotion(canvas, analysis, {
-        seedOffset,
+      canvasCaption.hidden = false;
+      canvasCaption.classList.add('is-live-quote');
+      canvasCaption.textContent = 'Listening to your words...';
+
+      currentPaintHandle = paintEmotion(canvas, analysis, {
+        compositionSeed: analysis.seed,
+        textureSeedOffset,
         animate: true,
         durationMs: 2600,
+        onActiveRegionChange: (region) => {
+          if (!isPainting) {
+            return;
+          }
+          if (region && region.quote) {
+            canvasCaption.hidden = false;
+            canvasCaption.classList.add('is-live-quote');
+            canvasCaption.textContent = `\u201C${region.quote}\u201D`;
+          } else if (region) {
+            canvasCaption.hidden = false;
+            canvasCaption.classList.add('is-live-quote');
+            canvasCaption.textContent = region.headline;
+          }
+        },
         onComplete: () => {
-          activeHandle = null;
           setPaintingBusy(false);
-          announce(`Painted ${analysis.title}.`);
+          updateRegionSpotlightUi();
+          announce(`Painted ${getDisplayTitle()}.`);
         },
       });
     } else {
       setPaintingBusy(false);
-      activeHandle = paintEmotion(canvas, analysis, {
-        seedOffset,
+      currentPaintHandle = paintEmotion(canvas, analysis, {
+        compositionSeed: analysis.seed,
+        textureSeedOffset,
         animate: false,
       });
-      activeHandle = null;
-      announce(`Displayed ${analysis.title}.`);
+      announce(`Displayed ${getDisplayTitle()}.`);
+    }
+
+    currentRegions = currentPaintHandle.getRegions();
+    updatePlacard(
+      analysis,
+      currentRegions,
+      textureSeedOffset,
+      options.revealPlacardAnimation ?? true,
+    );
+
+    if (!shouldAnimate) {
+      updateRegionSpotlightUi();
     }
   };
 
+  const applyCorrection = (next: ArtistCorrection): void => {
+    if (!currentText) {
+      return;
+    }
+    const cleaned: ArtistCorrection = {};
+    if (next.toneShift) {
+      cleaned.toneShift = next.toneShift;
+    }
+    if (next.emphasizedQuote && next.emphasizedQuote.trim().length > 0) {
+      cleaned.emphasizedQuote = next.emphasizedQuote.trim();
+    }
+    currentCorrection = cleaned.toneShift || cleaned.emphasizedQuote ? cleaned : undefined;
+    hasAcknowledgedUnderstanding = false;
+
+    const updatedAnalysis = analyzeJournal(currentText, currentCorrection);
+    paintOnMainCanvas(currentText, updatedAnalysis, currentTextureSeedOffset, {
+      animate: true,
+      kept: false,
+      revealPlacardAnimation: false,
+      collapseEditor: true,
+    });
+    renderArchive();
+  };
+
   const drawBlankPaper = (): void => {
-    lastCanvasWidth = canvas.getBoundingClientRect().width || 660;
+    if (currentPaintHandle) {
+      currentPaintHandle.cancel();
+      currentPaintHandle = null;
+    }
+    currentRegions = [];
+    pinnedRegionId = null;
+    hoveredRegionId = null;
+    canvasCaption.hidden = true;
+    regionInspector.hidden = true;
+    canvas.style.cursor = 'default';
+    lastCanvasWidth = canvas.getBoundingClientRect().width || 680;
     renderEmptyPaper(canvas, 17);
     canvas.setAttribute(
       'aria-label',
@@ -565,14 +1320,20 @@ export function mountJournalApp(root: HTMLElement): () => void {
     textarea.removeAttribute('aria-invalid');
     setFormHint(null);
     activeEntryId = entry.id;
+    currentCustomTitle = entry.customTitle;
+    currentCorrection = entry.correction;
+    currentEntryDateIso = entry.createdAt;
+    isSentencePickerOpen = false;
+    hasAcknowledgedUnderstanding = false;
 
-    paintOnMainCanvas(entry.text, entry.analysis, entry.seedOffset, {
+    paintOnMainCanvas(entry.text, entry.analysis, entry.textureSeedOffset, {
       animate: false,
       kept: true,
       revealPlacardAnimation: true,
+      collapseEditor: true,
     });
 
-    renderGallery();
+    renderArchive();
 
     paintingStage.scrollIntoView({
       behavior: prefersReducedMotion() ? 'auto' : 'smooth',
@@ -580,15 +1341,8 @@ export function mountJournalApp(root: HTMLElement): () => void {
     });
   };
 
-  const renderGallery = (): void => {
+  const renderGalleryGrid = (): void => {
     galleryGrid.replaceChildren();
-
-    if (entries.length === 0) {
-      gallerySection.hidden = true;
-      return;
-    }
-
-    gallerySection.hidden = false;
 
     entries.forEach((entry, index) => {
       const li = document.createElement('li');
@@ -601,10 +1355,12 @@ export function mountJournalApp(root: HTMLElement): () => void {
       }
       li.appendChild(article);
 
+      const displayTitle = entry.customTitle || entry.analysis.title;
+
       const thumbBtn = document.createElement('button');
       thumbBtn.type = 'button';
       thumbBtn.className = 'gallery-thumb-btn';
-      thumbBtn.setAttribute('aria-label', `Open ${entry.analysis.title}`);
+      thumbBtn.setAttribute('aria-label', `Open ${displayTitle}`);
       thumbBtn.addEventListener('click', () => openSavedEntry(entry));
 
       const thumbCanvas = document.createElement('canvas');
@@ -623,11 +1379,23 @@ export function mountJournalApp(root: HTMLElement): () => void {
       metaRow.className = 'gallery-meta-row';
       meta.appendChild(metaRow);
 
+      const dateAndComp = document.createElement('span');
+      dateAndComp.className = 'gallery-date-group';
+
       const dateEl = document.createElement('time');
       dateEl.className = 'gallery-date';
       dateEl.dateTime = entry.createdAt;
       dateEl.textContent = formatArchiveDate(entry.createdAt);
-      metaRow.appendChild(dateEl);
+      dateAndComp.appendChild(dateEl);
+
+      const compLabel = COMPOSITION_LABELS[entry.analysis.suggestedComposition];
+      if (compLabel) {
+        const compSpan = document.createElement('span');
+        compSpan.className = 'gallery-composition';
+        compSpan.textContent = ` \u00B7 ${compLabel}`;
+        dateAndComp.appendChild(compSpan);
+      }
+      metaRow.appendChild(dateAndComp);
 
       const primaryScore = entry.analysis.emotions[0];
       if (primaryScore) {
@@ -653,7 +1421,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
       const titleBtn = document.createElement('button');
       titleBtn.type = 'button';
       titleBtn.className = 'gallery-title-btn';
-      titleBtn.textContent = entry.analysis.title;
+      titleBtn.textContent = displayTitle;
       if (entry.id === activeEntryId) {
         titleBtn.setAttribute('aria-current', 'true');
       }
@@ -674,17 +1442,16 @@ export function mountJournalApp(root: HTMLElement): () => void {
       removeBtn.type = 'button';
       removeBtn.className = 'gallery-remove';
       removeBtn.textContent = 'Remove';
-      removeBtn.setAttribute('aria-label', `Remove ${entry.analysis.title}`);
+      removeBtn.setAttribute('aria-label', `Remove ${displayTitle}`);
       removeBtn.addEventListener('click', () => {
-        const removedTitle = entry.analysis.title;
         entries = removeJournalEntry(entry.id);
         if (activeEntryId === entry.id) {
           activeEntryId = null;
           isKept = false;
           updateKeepButtonUi();
         }
-        renderGallery();
-        announce(`Removed ${removedTitle} from past days.`);
+        renderArchive();
+        announce(`Removed ${displayTitle} from past days.`);
 
         const nextButtons = galleryGrid.querySelectorAll<HTMLButtonElement>('.gallery-title-btn');
         if (nextButtons.length > 0) {
@@ -699,11 +1466,256 @@ export function mountJournalApp(root: HTMLElement): () => void {
       galleryGrid.appendChild(li);
 
       paintEmotion(thumbCanvas, entry.analysis, {
-        seedOffset: entry.seedOffset,
+        compositionSeed: entry.analysis.seed,
+        textureSeedOffset: entry.textureSeedOffset,
         animate: false,
       });
     });
   };
+
+  const renderCalendarPanel = (): void => {
+    renderMonthCalendar({
+      container: calendarInner,
+      entries,
+      activeEntryId,
+      year: calendarYear,
+      month: calendarMonth,
+      onMonthChange: (nextYear, nextMonth) => {
+        calendarYear = nextYear;
+        calendarMonth = nextMonth;
+        renderCalendarPanel();
+      },
+      onSelectEntry: openSavedEntry,
+    });
+  };
+
+  const setArchiveTab = (tab: 'gallery' | 'calendar', focusTab = false): void => {
+    activeArchiveTab = tab;
+    const isGallery = tab === 'gallery';
+
+    galleryTab.setAttribute('aria-selected', isGallery ? 'true' : 'false');
+    galleryTab.tabIndex = isGallery ? 0 : -1;
+    calendarTab.setAttribute('aria-selected', !isGallery ? 'true' : 'false');
+    calendarTab.tabIndex = !isGallery ? 0 : -1;
+
+    galleryPanel.hidden = !isGallery;
+    calendarPanel.hidden = isGallery;
+
+    if (entries.length > 0) {
+      if (isGallery) {
+        renderGalleryGrid();
+      } else {
+        renderCalendarPanel();
+      }
+    }
+
+    if (focusTab) {
+      (isGallery ? galleryTab : calendarTab).focus();
+    }
+  };
+
+  const renderArchive = (): void => {
+    if (entries.length === 0) {
+      gallerySection.hidden = true;
+      galleryGrid.replaceChildren();
+      calendarInner.replaceChildren();
+      return;
+    }
+
+    gallerySection.hidden = false;
+    if (activeArchiveTab === 'gallery') {
+      galleryPanel.hidden = false;
+      calendarPanel.hidden = true;
+      renderGalleryGrid();
+    } else {
+      galleryPanel.hidden = true;
+      calendarPanel.hidden = false;
+      renderCalendarPanel();
+    }
+  };
+
+  // Segmented tabs interaction (click + WAI-ARIA Arrow/Home/End keyboard navigation)
+  galleryTab.addEventListener('click', () => setArchiveTab('gallery'));
+  calendarTab.addEventListener('click', () => setArchiveTab('calendar'));
+  tablist.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      event.preventDefault();
+      setArchiveTab(activeArchiveTab === 'gallery' ? 'calendar' : 'gallery', true);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      setArchiveTab('gallery', true);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      setArchiveTab('calendar', true);
+    }
+  });
+
+  // Inline editable title interactions
+  const startEditingTitle = (): void => {
+    if (!currentAnalysis || isEditingTitle) {
+      return;
+    }
+    isEditingTitle = true;
+    placardTitleHeading.hidden = true;
+    titleInput.value = getDisplayTitle();
+    titleInput.hidden = false;
+    titleInput.focus();
+    titleInput.select();
+  };
+
+  const finishEditingTitle = (save: boolean, returnFocus = false): void => {
+    if (!isEditingTitle) {
+      return;
+    }
+    isEditingTitle = false;
+
+    if (save && currentAnalysis) {
+      const next = titleInput.value.trim();
+      const previous = getDisplayTitle();
+      if (!next || next === currentAnalysis.title) {
+        currentCustomTitle = undefined;
+      } else {
+        currentCustomTitle = next;
+      }
+
+      if (activeEntryId) {
+        entries = updateEntryTitle(activeEntryId, currentCustomTitle);
+        renderArchive();
+      }
+
+      const updated = getDisplayTitle();
+      if (updated !== previous) {
+        announce(`Title updated to ${updated}.`);
+      }
+    }
+
+    updateTitleDisplay();
+    titleInput.hidden = true;
+    placardTitleHeading.hidden = false;
+    if (returnFocus) {
+      titleEditButton.focus();
+    }
+  };
+
+  titleEditButton.addEventListener('click', startEditingTitle);
+  titleInput.addEventListener('blur', () => finishEditingTitle(true, false));
+  titleInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      if (event.isComposing || event.keyCode === 229) {
+        return;
+      }
+      event.preventDefault();
+      finishEditingTitle(true, true);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      finishEditingTitle(false, true);
+    }
+  });
+
+  // Canvas pointer exploration (hover preview + tap/click spotlight)
+  const getNormalizedPoint = (event: PointerEvent | MouseEvent): [number, number] | null => {
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return null;
+    }
+    const nx = (event.clientX - rect.left) / rect.width;
+    const ny = (event.clientY - rect.top) / rect.height;
+    return [nx, ny];
+  };
+
+  canvas.addEventListener('pointermove', (event) => {
+    if (event.pointerType !== 'mouse' || isPainting || !currentPaintHandle) {
+      return;
+    }
+    const pt = getNormalizedPoint(event);
+    if (!pt) {
+      return;
+    }
+    const hit = currentPaintHandle.hitTestRegion(pt[0], pt[1]);
+    canvas.style.cursor = hit ? 'pointer' : 'default';
+
+    if (pinnedRegionId === null) {
+      const nextHover = hit ? hit.id : null;
+      if (nextHover !== hoveredRegionId) {
+        hoveredRegionId = nextHover;
+        updateRegionSpotlightUi();
+      }
+    }
+  });
+
+  canvas.addEventListener('pointerleave', () => {
+    canvas.style.cursor = 'default';
+    if (hoveredRegionId !== null) {
+      hoveredRegionId = null;
+      updateRegionSpotlightUi();
+    }
+  });
+
+  canvas.addEventListener('click', (event) => {
+    if (!currentPaintHandle || currentRegions.length === 0) {
+      return;
+    }
+    if (isPainting) {
+      currentPaintHandle.finishNow();
+    }
+    const pt = getNormalizedPoint(event);
+    if (!pt) {
+      return;
+    }
+    const hit = currentPaintHandle.hitTestRegion(pt[0], pt[1]);
+    if (hit) {
+      toggleRegionPin(hit);
+    } else {
+      clearSpotlight(true);
+    }
+  });
+
+  clearSpotlightButton.addEventListener('click', () => clearSpotlight(true));
+
+  const onDocumentKeydown = (event: KeyboardEvent): void => {
+    if (event.key === 'Escape' && !isEditingTitle && pinnedRegionId !== null) {
+      clearSpotlight(true);
+    }
+  };
+  document.addEventListener('keydown', onDocumentKeydown);
+
+  // Edit your words toggle
+  editWordsButton.addEventListener('click', () => {
+    isEditorExpanded = !isEditorExpanded;
+    syncImmersiveLayout();
+    if (isEditorExpanded) {
+      textarea.focus();
+      textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    }
+  });
+
+  // Gentle artist correction controls
+  yesRightButton.addEventListener('click', () => {
+    hasAcknowledgedUnderstanding = true;
+    isSentencePickerOpen = false;
+    updateCorrectionUi();
+    announce('Glad it resonated with your day.');
+  });
+
+  for (const [tone, btn] of toneButtons.entries()) {
+    btn.addEventListener('click', () => {
+      const nextTone = currentCorrection?.toneShift === tone ? undefined : tone;
+      applyCorrection({
+        toneShift: nextTone,
+        emphasizedQuote: currentCorrection?.emphasizedQuote,
+      });
+    });
+  }
+
+  emphasizeToggleButton.addEventListener('click', () => {
+    isSentencePickerOpen = !isSentencePickerOpen;
+    updateCorrectionUi();
+  });
+
+  resetCorrectionButton.addEventListener('click', () => {
+    isSentencePickerOpen = false;
+    applyCorrection({});
+  });
 
   // Voice dictation setup (strictly progressive enhancement)
   if (isVoiceInputSupported()) {
@@ -767,19 +1779,28 @@ export function mountJournalApp(root: HTMLElement): () => void {
     setFormHint(null);
 
     const sameAsCurrent = currentAnalysis !== null && trimmed === currentText;
-    const analysis = sameAsCurrent && currentAnalysis ? currentAnalysis : analyzeJournal(trimmed);
-    const nextSeedOffset = sameAsCurrent ? currentSeedOffset + 1 : 0;
-
     if (!sameAsCurrent) {
       activeEntryId = null;
+      currentCustomTitle = undefined;
+      currentCorrection = undefined;
+      currentEntryDateIso = new Date().toISOString();
+      isSentencePickerOpen = false;
+      hasAcknowledgedUnderstanding = false;
     }
 
-    paintOnMainCanvas(trimmed, analysis, nextSeedOffset, {
+    const analysis =
+      sameAsCurrent && currentAnalysis
+        ? currentAnalysis
+        : analyzeJournal(trimmed, currentCorrection);
+    const nextTextureOffset = sameAsCurrent ? currentTextureSeedOffset + 1 : 0;
+
+    paintOnMainCanvas(trimmed, analysis, nextTextureOffset, {
       animate: true,
       kept: false,
       revealPlacardAnimation: !sameAsCurrent,
+      collapseEditor: true,
     });
-    renderGallery();
+    renderArchive();
   });
 
   // Clear inline validation state as soon as the user types
@@ -825,14 +1846,20 @@ export function mountJournalApp(root: HTMLElement): () => void {
     textarea.removeAttribute('aria-invalid');
     setFormHint(null);
     activeEntryId = null;
+    currentCustomTitle = undefined;
+    currentCorrection = undefined;
+    currentEntryDateIso = new Date().toISOString();
+    isSentencePickerOpen = false;
+    hasAcknowledgedUnderstanding = false;
 
     const analysis = analyzeJournal(chosen.text);
     paintOnMainCanvas(chosen.text, analysis, 0, {
       animate: true,
       kept: false,
       revealPlacardAnimation: true,
+      collapseEditor: true,
     });
-    renderGallery();
+    renderArchive();
   });
 
   // Keep this day -> persist to localStorage Past Days archive
@@ -841,32 +1868,90 @@ export function mountJournalApp(root: HTMLElement): () => void {
       return;
     }
 
-    const result = saveJournalEntry(currentText, currentAnalysis, currentSeedOffset);
+    const result = saveJournalEntry(currentText, currentAnalysis, {
+      textureSeedOffset: currentTextureSeedOffset,
+      customTitle: currentCustomTitle,
+      correction: currentCorrection,
+      existingId: activeEntryId,
+    });
     entries = result.entries;
     activeEntryId = result.entry.id;
+    currentEntryDateIso = result.entry.createdAt;
     isKept = true;
 
+    const savedDate = new Date(result.entry.createdAt);
+    if (!Number.isNaN(savedDate.getTime())) {
+      calendarYear = savedDate.getFullYear();
+      calendarMonth = savedDate.getMonth();
+    }
+
     updateKeepButtonUi();
-    renderGallery();
-    announce(`Kept ${currentAnalysis.title} in your journal.`);
+    renderArchive();
+    announce(`Kept ${getDisplayTitle()} in your journal.`);
   });
 
-  // Download PNG
+  // Download artwork PNG
   downloadButton.addEventListener('click', () => {
     if (!currentAnalysis) {
       return;
     }
-    const dataUrl = exportPaintingDataUrl(currentAnalysis, currentSeedOffset, 1600, 1200);
+    const dataUrl = exportPaintingDataUrl(
+      currentAnalysis,
+      currentTextureSeedOffset,
+      1600,
+      1200,
+    );
     const link = document.createElement('a');
     link.href = dataUrl;
-    link.download = `${slugifyFilename(currentAnalysis.title)}.png`;
+    link.download = `${slugifyFilename(getDisplayTitle())}.png`;
     document.body.appendChild(link);
     link.click();
     link.remove();
-    announce(`Downloaded ${currentAnalysis.title} as PNG.`);
+    announce(`Downloaded ${getDisplayTitle()} as PNG.`);
   });
 
-  // Watch it paint again
+  // Dated archival gallery postcard PNG
+  postcardButton.addEventListener('click', () => {
+    if (!currentAnalysis) {
+      return;
+    }
+    const title = getDisplayTitle();
+    const dataUrl = exportPostcardDataUrl(currentAnalysis, {
+      title,
+      dateLabel: formatPostcardDate(currentEntryDateIso),
+      compositionSeed: currentAnalysis.seed,
+      textureSeedOffset: currentTextureSeedOffset,
+      width: 1400,
+      height: 1750,
+    });
+    const link = document.createElement('a');
+    link.href = dataUrl;
+    link.download = `${slugifyFilename(title)}-postcard.png`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    announce(`Downloaded dated postcard for ${title}.`);
+  });
+
+  // Flow water again (increments textureSeedOffset ONLY; preserves compositionSeed & meaning)
+  flowWaterButton.addEventListener('click', () => {
+    if (!currentAnalysis || !currentText) {
+      return;
+    }
+    const nextTexture = currentTextureSeedOffset + 1;
+    paintingStage.scrollIntoView({
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      block: 'nearest',
+    });
+    paintOnMainCanvas(currentText, currentAnalysis, nextTexture, {
+      animate: true,
+      kept: false,
+      revealPlacardAnimation: false,
+      collapseEditor: true,
+    });
+  });
+
+  // Watch it paint again (same composition & water flow, live synced captions)
   replayButton.addEventListener('click', () => {
     if (!currentAnalysis || !currentText) {
       return;
@@ -875,21 +1960,26 @@ export function mountJournalApp(root: HTMLElement): () => void {
       behavior: prefersReducedMotion() ? 'auto' : 'smooth',
       block: 'nearest',
     });
-    paintOnMainCanvas(currentText, currentAnalysis, currentSeedOffset, {
+    paintOnMainCanvas(currentText, currentAnalysis, currentTextureSeedOffset, {
       animate: true,
       kept: isKept,
       revealPlacardAnimation: false,
+      collapseEditor: true,
     });
   });
 
-  // Write another day
+  // Write another day -> return to clean writing view
   anotherButton.addEventListener('click', () => {
-    if (activeHandle) {
-      activeHandle.cancel();
-      activeHandle = null;
+    if (currentPaintHandle) {
+      currentPaintHandle.cancel();
+      currentPaintHandle = null;
     }
     voiceController?.stop();
     setPaintingBusy(false);
+
+    if (isEditingTitle) {
+      finishEditingTitle(false, false);
+    }
 
     textarea.value = '';
     textarea.removeAttribute('aria-invalid');
@@ -897,15 +1987,23 @@ export function mountJournalApp(root: HTMLElement): () => void {
 
     currentText = '';
     currentAnalysis = null;
-    currentSeedOffset = 0;
+    currentTextureSeedOffset = 0;
+    currentCustomTitle = undefined;
+    currentCorrection = undefined;
+    currentEntryDateIso = new Date().toISOString();
     activeEntryId = null;
     isKept = false;
+    isImmersive = false;
+    isEditorExpanded = true;
+    isSentencePickerOpen = false;
+    hasAcknowledgedUnderstanding = false;
 
+    syncImmersiveLayout();
     placard.hidden = true;
     placard.classList.remove('is-entering');
     setAmbientForAnalysis(null);
     drawBlankPaper();
-    renderGallery();
+    renderArchive();
 
     window.scrollTo({
       top: 0,
@@ -915,9 +2013,56 @@ export function mountJournalApp(root: HTMLElement): () => void {
     announce('Cleared workspace for a new day.');
   });
 
-  // Initial paint of blank cotton watercolor paper and saved archive
+  // JSON backup export & import
+  exportBackupButton.addEventListener('click', () => {
+    const json = exportEntriesBackupJson();
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `emotion-journal-backup-${formatIsoDate(new Date())}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setBackupStatus(`Exported ${entries.length} kept ${entries.length === 1 ? 'day' : 'days'} as JSON.`);
+    announce('Exported journal backup as JSON.');
+  });
+
+  importBackupButton.addEventListener('click', () => {
+    importFileInput.value = '';
+    importFileInput.click();
+  });
+
+  importFileInput.addEventListener('change', () => {
+    const file = importFileInput.files?.[0];
+    if (!file) {
+      return;
+    }
+    file
+      .text()
+      .then((contents) => {
+        const result = importEntriesBackupJson(contents);
+        entries = result.entries;
+        renderArchive();
+        const msg =
+          result.importedCount > 0
+            ? `Imported ${result.importedCount} ${result.importedCount === 1 ? 'day' : 'days'} into your journal.`
+            : 'All days in that backup were already in your journal.';
+        setBackupStatus(msg);
+        announce(msg);
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : 'Could not import that backup file.';
+        setBackupStatus(msg);
+        announce(msg);
+      });
+  });
+
+  // Initial render: blank cotton paper + archive
+  syncImmersiveLayout();
   drawBlankPaper();
-  renderGallery();
+  renderArchive();
 
   // Keep canvas crisp on viewport width resize without disrupting active animation
   let resizeTimer: number | null = null;
@@ -937,11 +2082,16 @@ export function mountJournalApp(root: HTMLElement): () => void {
           return;
         }
         if (currentAnalysis) {
-          lastCanvasWidth = canvas.getBoundingClientRect().width || 660;
-          paintEmotion(canvas, currentAnalysis, {
-            seedOffset: currentSeedOffset,
+          lastCanvasWidth = canvas.getBoundingClientRect().width || 680;
+          currentPaintHandle = paintEmotion(canvas, currentAnalysis, {
+            compositionSeed: currentAnalysis.seed,
+            textureSeedOffset: currentTextureSeedOffset,
             animate: false,
           });
+          currentRegions = currentPaintHandle.getRegions();
+          if (pinnedRegionId) {
+            currentPaintHandle.setSpotlightRegion(pinnedRegionId);
+          }
         } else {
           drawBlankPaper();
         }
@@ -951,8 +2101,8 @@ export function mountJournalApp(root: HTMLElement): () => void {
   }
 
   return () => {
-    if (activeHandle) {
-      activeHandle.cancel();
+    if (currentPaintHandle) {
+      currentPaintHandle.cancel();
     }
     if (announceTimer !== null) {
       window.clearTimeout(announceTimer);
@@ -960,6 +2110,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
     if (resizeTimer !== null) {
       window.clearTimeout(resizeTimer);
     }
+    document.removeEventListener('keydown', onDocumentKeydown);
     resizeObserver?.disconnect();
     voiceController?.destroy();
   };

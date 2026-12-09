@@ -1,4 +1,5 @@
-import type { EmotionAnalysis, EmotionId } from '../emotion/types';
+import type { ArtistCorrection, EmotionAnalysis, EmotionId } from '../emotion/types';
+import { analyzeJournal } from '../emotion/analyzer';
 
 export interface JournalEntry {
   id: string;
@@ -6,11 +7,21 @@ export interface JournalEntry {
   updatedAt: string;
   text: string;
   seedOffset: number;
+  textureSeedOffset: number;
+  customTitle?: string;
+  correction?: ArtistCorrection;
   analysis: EmotionAnalysis;
 }
 
+interface BackupEnvelope {
+  app: string;
+  version: number;
+  exportedAt: string;
+  entries: JournalEntry[];
+}
+
 const STORAGE_KEY = 'emotion-journal.entries.v1';
-const MAX_ENTRIES = 40;
+const MAX_ENTRIES = 240;
 
 const VALID_EMOTIONS: ReadonlySet<EmotionId> = new Set([
   'joy',
@@ -25,6 +36,13 @@ const VALID_EMOTIONS: ReadonlySet<EmotionId> = new Set([
   'wonder',
 ]);
 
+const VALID_TONE_SHIFTS: ReadonlySet<NonNullable<ArtistCorrection['toneShift']>> = new Set([
+  'more-peaceful',
+  'more-intense',
+  'more-complicated',
+  'more-minimal',
+]);
+
 function generateId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
@@ -32,7 +50,35 @@ function generateId(): string {
   return `entry-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
-function isValidAnalysis(value: unknown): value is EmotionAnalysis {
+function sanitizeCorrection(value: unknown): ArtistCorrection | undefined {
+  if (!value || typeof value !== 'object') {
+    return undefined;
+  }
+  const candidate = value as Record<string, unknown>;
+  const correction: ArtistCorrection = {};
+  if (
+    typeof candidate.toneShift === 'string' &&
+    VALID_TONE_SHIFTS.has(candidate.toneShift as NonNullable<ArtistCorrection['toneShift']>)
+  ) {
+    correction.toneShift = candidate.toneShift as NonNullable<ArtistCorrection['toneShift']>;
+  }
+  if (typeof candidate.emphasizedQuote === 'string' && candidate.emphasizedQuote.trim().length > 0) {
+    correction.emphasizedQuote = candidate.emphasizedQuote.trim();
+  }
+  return correction.toneShift || correction.emphasizedQuote ? correction : undefined;
+}
+
+function hasV3Fields(candidate: Partial<EmotionAnalysis>): boolean {
+  return (
+    Boolean(candidate.dimensions && typeof candidate.dimensions === 'object') &&
+    Array.isArray(candidate.moments) &&
+    candidate.moments.length > 0 &&
+    typeof candidate.suggestedComposition === 'string' &&
+    typeof candidate.relationship === 'string'
+  );
+}
+
+function isValidBaseAnalysis(value: unknown): value is Partial<EmotionAnalysis> {
   if (!value || typeof value !== 'object') {
     return false;
   }
@@ -62,28 +108,66 @@ function isValidAnalysis(value: unknown): value is EmotionAnalysis {
       VALID_EMOTIONS.has(score.id as EmotionId) &&
       typeof score.label === 'string' &&
       typeof score.weight === 'number' &&
-      Number.isFinite(score.weight) &&
-      typeof score.headline === 'string' &&
-      typeof score.explanation === 'string',
+      Number.isFinite(score.weight),
   );
 }
 
-function isValidEntry(value: unknown): value is JournalEntry {
+function normalizeEntry(value: unknown): JournalEntry | null {
   if (!value || typeof value !== 'object') {
-    return false;
+    return null;
   }
-  const candidate = value as Partial<JournalEntry>;
-  return (
-    typeof candidate.id === 'string' &&
-    candidate.id.length > 0 &&
-    typeof candidate.createdAt === 'string' &&
-    typeof candidate.updatedAt === 'string' &&
-    typeof candidate.text === 'string' &&
-    candidate.text.trim().length > 0 &&
-    typeof candidate.seedOffset === 'number' &&
-    Number.isFinite(candidate.seedOffset) &&
-    isValidAnalysis(candidate.analysis)
-  );
+  const candidate = value as Record<string, unknown>;
+  if (
+    typeof candidate.id !== 'string' ||
+    candidate.id.trim().length === 0 ||
+    typeof candidate.text !== 'string' ||
+    candidate.text.trim().length === 0
+  ) {
+    return null;
+  }
+
+  const nowIso = new Date().toISOString();
+  const createdAt =
+    typeof candidate.createdAt === 'string' && !Number.isNaN(Date.parse(candidate.createdAt))
+      ? candidate.createdAt
+      : nowIso;
+  const updatedAt =
+    typeof candidate.updatedAt === 'string' && !Number.isNaN(Date.parse(candidate.updatedAt))
+      ? candidate.updatedAt
+      : createdAt;
+
+  const rawTexture =
+    typeof candidate.textureSeedOffset === 'number' && Number.isFinite(candidate.textureSeedOffset)
+      ? candidate.textureSeedOffset
+      : typeof candidate.seedOffset === 'number' && Number.isFinite(candidate.seedOffset)
+        ? candidate.seedOffset
+        : 0;
+  const textureSeedOffset = Math.max(0, Math.floor(rawTexture));
+  const correction = sanitizeCorrection(candidate.correction);
+  const customTitle =
+    typeof candidate.customTitle === 'string' && candidate.customTitle.trim().length > 0
+      ? candidate.customTitle.trim()
+      : undefined;
+
+  let analysis: EmotionAnalysis;
+  if (isValidBaseAnalysis(candidate.analysis) && hasV3Fields(candidate.analysis)) {
+    analysis = candidate.analysis as EmotionAnalysis;
+  } else {
+    // Seamlessly upgrade legacy v1/v2 entries without losing saved days
+    analysis = analyzeJournal(candidate.text.trim(), correction);
+  }
+
+  return {
+    id: candidate.id,
+    createdAt,
+    updatedAt,
+    text: candidate.text.trim(),
+    seedOffset: textureSeedOffset,
+    textureSeedOffset,
+    ...(customTitle ? { customTitle } : {}),
+    ...(correction ? { correction } : {}),
+    analysis,
+  };
 }
 
 function writeEntries(entries: JournalEntry[]): void {
@@ -105,23 +189,45 @@ export function loadEntries(): JournalEntry[] {
     if (!Array.isArray(parsed)) {
       return [];
     }
-    return parsed.filter(isValidEntry);
+    const normalized: JournalEntry[] = [];
+    for (const item of parsed) {
+      const entry = normalizeEntry(item);
+      if (entry) {
+        normalized.push(entry);
+      }
+    }
+    return normalized;
   } catch {
     return [];
   }
 }
 
+export interface SaveEntryOptions {
+  textureSeedOffset?: number;
+  customTitle?: string;
+  correction?: ArtistCorrection;
+  existingId?: string | null;
+}
+
 export function saveJournalEntry(
   text: string,
   analysis: EmotionAnalysis,
-  seedOffset = 0,
+  options: SaveEntryOptions = {},
 ): { entry: JournalEntry; entries: JournalEntry[] } {
   const normalized = text.trim();
   const now = new Date().toISOString();
   const existing = loadEntries();
-  const existingIndex = existing.findIndex(
-    (item) => item.text.trim() === normalized,
-  );
+  const textureSeedOffset = Math.max(0, Math.floor(options.textureSeedOffset ?? 0));
+  const customTitle = options.customTitle?.trim() || undefined;
+  const correction = sanitizeCorrection(options.correction);
+
+  let existingIndex = -1;
+  if (options.existingId) {
+    existingIndex = existing.findIndex((item) => item.id === options.existingId);
+  }
+  if (existingIndex < 0) {
+    existingIndex = existing.findIndex((item) => item.text.trim() === normalized);
+  }
 
   let entry: JournalEntry;
   let updated: JournalEntry[];
@@ -129,10 +235,14 @@ export function saveJournalEntry(
   if (existingIndex >= 0) {
     const previous = existing[existingIndex];
     entry = {
-      ...previous,
-      text: normalized,
+      id: previous.id,
+      createdAt: previous.createdAt,
       updatedAt: now,
-      seedOffset,
+      text: normalized,
+      seedOffset: textureSeedOffset,
+      textureSeedOffset,
+      ...(customTitle ? { customTitle } : {}),
+      ...(correction ? { correction } : {}),
       analysis,
     };
     updated = [
@@ -146,7 +256,10 @@ export function saveJournalEntry(
       createdAt: now,
       updatedAt: now,
       text: normalized,
-      seedOffset,
+      seedOffset: textureSeedOffset,
+      textureSeedOffset,
+      ...(customTitle ? { customTitle } : {}),
+      ...(correction ? { correction } : {}),
       analysis,
     };
     updated = [entry, ...existing];
@@ -157,15 +270,28 @@ export function saveJournalEntry(
   return { entry, entries: bounded };
 }
 
-export function updateEntrySeedOffset(
+export function updateEntryTitle(
   id: string,
-  seedOffset: number,
+  customTitle: string | undefined,
 ): JournalEntry[] {
   const existing = loadEntries();
+  const cleaned = customTitle?.trim() || undefined;
   const now = new Date().toISOString();
-  const updated = existing.map((item) =>
-    item.id === id ? { ...item, seedOffset, updatedAt: now } : item,
-  );
+  const updated = existing.map((item) => {
+    if (item.id !== id) {
+      return item;
+    }
+    const next: JournalEntry = {
+      ...item,
+      updatedAt: now,
+    };
+    if (cleaned) {
+      next.customTitle = cleaned;
+    } else {
+      delete next.customTitle;
+    }
+    return next;
+  });
   writeEntries(updated);
   return updated;
 }
@@ -175,4 +301,81 @@ export function removeJournalEntry(id: string): JournalEntry[] {
   const updated = existing.filter((item) => item.id !== id);
   writeEntries(updated);
   return updated;
+}
+
+export function exportEntriesBackupJson(): string {
+  const payload: BackupEnvelope = {
+    app: 'emotion-watercolor-journal',
+    version: 3,
+    exportedAt: new Date().toISOString(),
+    entries: loadEntries(),
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+export function importEntriesBackupJson(
+  rawJson: string,
+): { importedCount: number; entries: JournalEntry[] } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new Error('That file could not be read as valid JSON.');
+  }
+
+  const candidateList: unknown[] | null = Array.isArray(parsed)
+    ? parsed
+    : parsed &&
+        typeof parsed === 'object' &&
+        Array.isArray((parsed as { entries?: unknown }).entries)
+      ? (parsed as { entries: unknown[] }).entries
+      : null;
+
+  if (!candidateList) {
+    throw new Error('No journal entries were found in that backup file.');
+  }
+
+  const incoming: JournalEntry[] = [];
+  for (const item of candidateList) {
+    const entry = normalizeEntry(item);
+    if (entry) {
+      incoming.push(entry);
+    }
+  }
+
+  if (incoming.length === 0) {
+    throw new Error('No valid journal entries were found in that backup file.');
+  }
+
+  const existing = loadEntries();
+  const byId = new Map<string, JournalEntry>();
+  const bySignature = new Set<string>();
+
+  for (const item of existing) {
+    byId.set(item.id, item);
+    bySignature.add(`${item.createdAt.slice(0, 10)}::${item.text}`);
+  }
+
+  let importedCount = 0;
+  for (const item of incoming) {
+    const sig = `${item.createdAt.slice(0, 10)}::${item.text}`;
+    if (!byId.has(item.id) && !bySignature.has(sig)) {
+      byId.set(item.id, item);
+      bySignature.add(sig);
+      importedCount += 1;
+    } else if (byId.has(item.id)) {
+      const prev = byId.get(item.id)!;
+      if (Date.parse(item.updatedAt) > Date.parse(prev.updatedAt)) {
+        byId.set(item.id, item);
+        importedCount += 1;
+      }
+    }
+  }
+
+  const merged = Array.from(byId.values())
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+    .slice(0, MAX_ENTRIES);
+
+  writeEntries(merged);
+  return { importedCount, entries: merged };
 }

@@ -1,4 +1,4 @@
-import type { ArcPoint, EmotionAnalysis, EmotionId, EmotionScore } from './types';
+import type { ArcPoint, ArtistCorrection, EmotionAnalysis, EmotionId, EmotionScore } from './types';
 import {
   COMMON_ACRONYMS,
   CONTEXT_THEME_WORDS,
@@ -13,20 +13,13 @@ import {
   NEGATION_REDIRECT,
   NEGATION_STOPPERS,
   NEGATION_WORDS,
-  NEUTRAL_REFLECTIONS,
-  NEUTRAL_TITLES,
-  PAIR_REFLECTIONS,
-  PAIR_TITLES,
-  SINGLE_REFLECTIONS,
-  SINGLE_TITLES,
   STEM_LEXICON,
-  TITLE_ADJECTIVES,
-  TITLE_NOUNS,
   WORD_LEXICON,
   type ContextTheme,
   type EmotionWeights,
   type IdiomEntry,
 } from './lexicon';
+import { buildExperienceLayer, type ClauseSummary } from './experience';
 import {
   EMOTION_VAD,
   IMPLICIT_IMAGERY_PATTERNS,
@@ -278,6 +271,17 @@ const LAUGH_VERBS = new Set<string>([
 const CONCESSIVE_STARTERS = new Set<string>(['although', 'though', 'while']);
 
 /**
+ * Protect abbreviations ("a.m.", "p.m.", "Mr.", "Dr.") and clock colons ("9:00")
+ * 1-to-1 so sentence/clause boundary regexes never split inside times or honorifics.
+ */
+function maskNonBoundaryPunctuation(text: string): string {
+  return text
+    .replace(/\b([ap])\.m\./gi, (_, ap: string) => `${ap}_m_`)
+    .replace(/\b(Mr|Mrs|Ms|Dr|St)\./gi, (_, title: string) => `${title}_`)
+    .replace(/(\d):(\d{2})/g, '$1_$2');
+}
+
+/**
  * Split text into sentences and then clauses while preserving exact original character indices.
  */
 function segmentText(originalText: string, normText: string): {
@@ -285,8 +289,9 @@ function segmentText(originalText: string, normText: string): {
   clauses: ClauseSegment[];
 } {
   const sentences: Array<{ text: string; start: number; end: number }> = [];
+  const maskedText = maskNonBoundaryPunctuation(normText);
   const sentenceRegex = /[^.!?\n\u2026]+(?:[.!?\u2026]+|$)/g;
-  let sMatch: RegExpExecArray | null = sentenceRegex.exec(normText);
+  let sMatch: RegExpExecArray | null = sentenceRegex.exec(maskedText);
 
   while (sMatch !== null) {
     const rawSeg = sMatch[0];
@@ -300,16 +305,16 @@ function segmentText(originalText: string, normText: string): {
         sentences.push({ text, start, end });
       }
     }
-    sMatch = sentenceRegex.exec(normText);
+    sMatch = sentenceRegex.exec(maskedText);
   }
 
   const clauses: ClauseSegment[] = [];
 
   sentences.forEach((sentence, sentenceIndex) => {
-    // First split on strong clause punctuation (; : — – -- or comma)
+    // First split on strong clause punctuation (; : — – -- or comma) using maskedText so 9:00 stays intact
     const roughRanges: Array<{ start: number; end: number }> = [];
     const punctRegex = /[^,;:\u2014\u2013]+/g;
-    const slice = normText.slice(sentence.start, sentence.end);
+    const slice = maskedText.slice(sentence.start, sentence.end);
     let pMatch: RegExpExecArray | null = punctRegex.exec(slice);
     while (pMatch !== null) {
       const part = pMatch[0];
@@ -756,11 +761,41 @@ function analyzeClause(
     (t) => LAUGH_VERBS.has(t.lower) || t.lower === 'laughter'
   );
   const laughHurtWords = new Set(['hurt', 'hurts', 'hurting', 'ache', 'ached', 'aching', 'sore', 'cried', 'crying', 'tears']);
+  const clauseHasRupture = tokens.some((t) =>
+    ['betrayal', 'betrayed', 'betray', 'split', 'shattered', 'severed', 'fractured', 'broke', 'broken', 'ruined', 'destroyed', 'abandoned', 'deceived'].includes(t.lower)
+  );
+  const warmSocialWords = new Set(['friendship', 'friends', 'trust', 'love', 'loved', 'together', 'bond', 'company']);
+  const heavySettlingNouns = new Set([
+    'grief', 'sorrow', 'sadness', 'heaviness', 'heavy', 'gloom', 'dread', 'despair',
+    'loneliness', 'emptiness', 'melancholy', 'fog', 'darkness', 'shadow', 'ache', 'silence',
+  ]);
+  const clauseHasHeavySettler = tokens.some((t) => heavySettlingNouns.has(t.lower));
 
   for (let i = 0; i < tokens.length; i += 1) {
     if (consumed.has(i)) continue;
     const tok = tokens[i];
     const w = tok.lower;
+
+    // Suppress warm social gratitude/joy when the clause describes betrayal or relational rupture
+    if (clauseHasRupture && warmSocialWords.has(w)) {
+      continue;
+    }
+
+    // Do not read "settled" as peaceful calm when grief/sorrow/heaviness is what settled over the writer
+    if ((w === 'settled' || w === 'settling') && (clauseHasHeavySettler || scores.melancholy >= 0.7 || scores.anxiety >= 0.7)) {
+      accumulateVad(EMOTION_VAD.melancholy, 0.4, false);
+      applyCueWeights(
+        { melancholy: 0.4 },
+        { negated: false, strongNegation: false, multiplier: 1.0 },
+        scores,
+        suppressed,
+        evidence,
+        clauseIndex,
+        tok.start,
+        tok.end
+      );
+      continue;
+    }
 
     // Flip sarcastic praise words in friction-laden sarcastic sentences ("thrilled to sit in traffic")
     if (sentenceIsSarcastic && SARCASTIC_POSITIVE_WORDS.has(w)) {
@@ -1426,126 +1461,6 @@ function sanitizeNoDashes(text: string): string {
     .trim();
 }
 
-function generateTitle(
-  emotions: EmotionScore[],
-  arc: ArcPoint[],
-  themes: ContextTheme[],
-  hasPriorAnxietyRelief: boolean,
-  seed: number,
-  isNeutral: boolean
-): string {
-  if (isNeutral) {
-    return NEUTRAL_TITLES[seed % NEUTRAL_TITLES.length];
-  }
-
-  const primary = emotions[0].id;
-  const secondary = emotions[1];
-  const ids = new Set(emotions.map((e) => e.id));
-
-  // Context-aware spotlight for anticipatory showtime / demo excitement + jitters
-  if (
-    !hasPriorAnxietyRelief &&
-    themes.includes('performance') &&
-    ids.has('anxiety') &&
-    ids.has('excitement')
-  ) {
-    const options = ['Nerves Before Showtime', 'Bright Spark Before Showtime', 'Steady Breath Before Showtime'];
-    return options[seed % options.length];
-  }
-
-  // Arc shift between distinct start and end emotions
-  const startEmotion = arc[0]?.emotion;
-  const endEmotion = arc[arc.length - 1]?.emotion;
-  if (arc.length >= 2 && startEmotion && endEmotion && startEmotion !== endEmotion) {
-    const key = [startEmotion, endEmotion].sort().join('+');
-    const pairPool = PAIR_TITLES[key];
-    if (pairPool && pairPool.length > 0) {
-      return sanitizeNoDashes(pairPool[seed % pairPool.length]);
-    }
-  }
-
-  // Meaningful multi-emotion blend
-  if (secondary && secondary.weight >= 0.22) {
-    const key = [primary, secondary.id].sort().join('+');
-    const pairPool = PAIR_TITLES[key];
-    if (pairPool && pairPool.length > 0) {
-      return sanitizeNoDashes(pairPool[seed % pairPool.length]);
-    }
-    const adjList = TITLE_ADJECTIVES[primary];
-    const nounList = TITLE_NOUNS[secondary.id];
-    const adj = adjList[seed % adjList.length];
-    const noun = nounList[(seed >>> 3) % nounList.length];
-    return sanitizeNoDashes(`${adj} ${noun}`);
-  }
-
-  const singlePool = SINGLE_TITLES[primary];
-  return sanitizeNoDashes(singlePool[seed % singlePool.length]);
-}
-
-function generateReflection(
-  emotions: EmotionScore[],
-  arc: ArcPoint[],
-  themes: ContextTheme[],
-  hasPriorAnxietyRelief: boolean,
-  seed: number,
-  isNeutral: boolean
-): string {
-  if (isNeutral) {
-    return NEUTRAL_REFLECTIONS[seed % NEUTRAL_REFLECTIONS.length];
-  }
-
-  const primary = emotions[0].id;
-  const secondary = emotions[1];
-  const ids = new Set(emotions.map((e) => e.id));
-
-  // Anticipatory performance excitement + nerves + steadiness synthesis
-  if (
-    !hasPriorAnxietyRelief &&
-    themes.includes('performance') &&
-    ids.has('anxiety') &&
-    ids.has('excitement')
-  ) {
-    return sanitizeNoDashes(
-      'You stand at the edge of something big, nerves humming alongside anticipation, while your preparation holds steady beneath your feet.'
-    );
-  }
-
-  // Distinct emotional arc shift from opening to closing
-  if (arc.length >= 2) {
-    const first = arc[0];
-    const last = arc[arc.length - 1];
-    const valenceShift = last.valence - first.valence;
-    if (first.emotion !== last.emotion && Math.abs(valenceShift) >= 0.45) {
-      const openPhrase = EMOTION_PROFILES[first.emotion].openingPhrase;
-      const closePhrase = EMOTION_PROFILES[last.emotion].closingPhrase;
-      if (valenceShift > 0) {
-        return sanitizeNoDashes(
-          `It sounds like your day began carrying ${openPhrase}, before softening into ${closePhrase}.`
-        );
-      }
-      return sanitizeNoDashes(
-        `What began with ${openPhrase} seemed to grow heavier along the way, leaving behind ${closePhrase}.`
-      );
-    }
-  }
-
-  // Multi-emotion blend reflection
-  if (secondary && secondary.weight >= 0.24) {
-    const key = [primary, secondary.id].sort().join('+');
-    if (PAIR_REFLECTIONS[key]) {
-      return sanitizeNoDashes(PAIR_REFLECTIONS[key]);
-    }
-    const p1 = EMOTION_PROFILES[primary].nounPhrase;
-    const p2 = EMOTION_PROFILES[secondary.id].nounPhrase;
-    return sanitizeNoDashes(
-      `Your words weave together ${p1} and ${p2}, capturing the real layered texture of how today actually felt.`
-    );
-  }
-
-  const pool = SINGLE_REFLECTIONS[primary];
-  return sanitizeNoDashes(pool[seed % pool.length]);
-}
-
 function buildArc(clauseAnalyses: ClauseAnalysis[], fallbackPrimary: EmotionId, baseArousalShift: number): ArcPoint[] {
   if (clauseAnalyses.length === 0) {
     const profile = EMOTION_PROFILES[fallbackPrimary];
@@ -1646,7 +1561,7 @@ function buildArc(clauseAnalyses: ClauseAnalysis[], fallbackPrimary: EmotionId, 
   }));
 }
 
-export function analyzeJournal(text: string): EmotionAnalysis {
+export function analyzeJournal(text: string, correction?: ArtistCorrection): EmotionAnalysis {
   const safeText = typeof text === 'string' ? text : '';
   const trimmed = safeText.trim();
   const seed = computeSeed(safeText);
@@ -1654,28 +1569,50 @@ export function analyzeJournal(text: string): EmotionAnalysis {
   const wordCount = wordMatches ? wordMatches.length : 0;
 
   if (!trimmed || wordCount === 0) {
-    const title = generateTitle([], [], [], false, seed, true);
-    const reflection = generateReflection([], [], [], false, seed, true);
-    return {
-      primary: 'calm',
-      emotions: [
-        {
-          id: 'calm',
-          label: EMOTION_LABELS.calm,
-          weight: 1,
-          intensity: 0.18,
-          headline: 'Quiet stillness',
-          explanation: 'The page rests quietly in pale light, waiting for whatever moment you feel ready to share.',
-        },
-      ],
+    const emptyEmotions: EmotionScore[] = [
+      {
+        id: 'calm',
+        label: EMOTION_LABELS.calm,
+        weight: 1,
+        intensity: 0.18,
+        headline: 'Quiet stillness',
+        explanation: 'The page rests quietly in pale light, waiting for whatever moment you feel ready to share.',
+      },
+    ];
+    const emptyArc: ArcPoint[] = [{ position: 0.5, emotion: 'calm', valence: 0.12, arousal: 0.16 }];
+    const emptyExp = buildExperienceLayer({
+      originalText: '',
+      clauses: [],
+      emotions: emptyEmotions,
+      arc: emptyArc,
       valence: 0.12,
       arousal: 0.16,
       complexity: 0,
-      arc: [{ position: 0.5, emotion: 'calm', valence: 0.12, arousal: 0.16 }],
-      title,
-      reflection,
+      entryVad: { valence: 0.12, arousal: 0.16, dominance: 0.62 },
+      profile: extractPsycholinguisticProfile([]),
+      themes: [],
+      hasPriorAnxietyRelief: false,
+      seed,
+      isNeutral: true,
+      correction,
+    });
+    return {
+      primary: 'calm',
+      emotions: emptyEmotions,
+      valence: 0.12,
+      arousal: 0.16,
+      complexity: 0,
+      arc: emptyArc,
+      title: emptyExp.title,
+      reflection: emptyExp.reflection,
       seed,
       wordCount: 0,
+      dimensions: emptyExp.dimensions,
+      states: emptyExp.states,
+      motifs: emptyExp.motifs,
+      relationship: emptyExp.relationship,
+      suggestedComposition: emptyExp.suggestedComposition,
+      moments: emptyExp.moments,
     };
   }
 
@@ -1754,8 +1691,9 @@ export function analyzeJournal(text: string): EmotionAnalysis {
 
   // 3D VAD Manifold Disambiguation (separates high-dominance frustration from low-dominance anxiety/melancholy,
   // and low-dominance vast wonder from high-dominance joy/excitement).
+  let entryVad: VadVector = { valence: 0.1, arousal: 0.22, dominance: 0.6 };
   if (entryVadW > 0) {
-    const entryVad: VadVector = {
+    entryVad = {
       valence: clamp(entryVadV / entryVadW + entryProfile.appraisalValenceHint, -1, 1),
       arousal: clamp(
         entryVadA / entryVadW + entryProfile.appraisalArousalShift + styleCues.arousalShift * 0.5,
@@ -1797,29 +1735,69 @@ export function analyzeJournal(text: string): EmotionAnalysis {
   const topScore = ranked[0].score;
   const isNeutral = topScore < 0.2;
 
+  const clauseSummaries: ClauseSummary[] = clauseAnalyses.map((ca, idx) => {
+    const dom = dominantEmotionOfScores(ca.scores);
+    return {
+      index: idx,
+      text: ca.segment.text,
+      lowerWords: ca.segment.tokens.map((t) => t.lower),
+      scores: ca.scores,
+      dominantEmotion: dom?.id ?? null,
+      dominantScore: dom?.value ?? 0,
+      valence: ca.vad.valence,
+      arousal: ca.vad.arousal,
+      dominance: ca.vad.dominance,
+      startsWithContrastive: ca.segment.startsWithContrastive,
+    };
+  });
+
   if (isNeutral) {
-    const title = generateTitle([], [], overallThemes, false, seed, true);
-    const reflection = generateReflection([], [], overallThemes, false, seed, true);
+    const neutralEmotions: EmotionScore[] = [
+      {
+        id: 'calm',
+        label: EMOTION_LABELS.calm,
+        weight: 1,
+        intensity: 0.24,
+        headline: 'Unhurried stillness',
+        explanation: 'Your entry reads calm and matter of fact, leaving quiet breathing room on the page.',
+      },
+    ];
+    const neutralArousal = roundTo(clamp(0.2 + styleCues.arousalShift, 0.08, 0.5), 4);
+    const neutralArc: ArcPoint[] = [{ position: 0.5, emotion: 'calm', valence: 0.14, arousal: 0.2 }];
+    const neutralExp = buildExperienceLayer({
+      originalText: safeText,
+      clauses: clauseSummaries,
+      emotions: neutralEmotions,
+      arc: neutralArc,
+      valence: 0.14,
+      arousal: neutralArousal,
+      complexity: 0,
+      entryVad,
+      profile: entryProfile,
+      themes: overallThemes,
+      hasPriorAnxietyRelief: false,
+      seed,
+      isNeutral: true,
+      correction,
+    });
     return {
       primary: 'calm',
-      emotions: [
-        {
-          id: 'calm',
-          label: EMOTION_LABELS.calm,
-          weight: 1,
-          intensity: 0.24,
-          headline: 'Unhurried stillness',
-          explanation: 'Your entry reads calm and matter of fact, leaving quiet breathing room on the page.',
-        },
-      ],
+      emotions: neutralEmotions,
       valence: 0.14,
-      arousal: roundTo(clamp(0.2 + styleCues.arousalShift, 0.08, 0.5), 4),
-      complexity: 0,
-      arc: [{ position: 0.5, emotion: 'calm', valence: 0.14, arousal: 0.2 }],
-      title,
-      reflection,
+      arousal: neutralExp.adjustedArousal ?? neutralArousal,
+      complexity: neutralExp.adjustedComplexity ?? 0,
+      arc: neutralArc,
+      title: neutralExp.title,
+      reflection: neutralExp.reflection,
       seed,
       wordCount,
+      dimensions: neutralExp.dimensions,
+      states: neutralExp.states,
+      motifs: neutralExp.motifs,
+      relationship: neutralExp.relationship,
+      suggestedComposition: neutralExp.suggestedComposition,
+      moments: neutralExp.moments,
+      ...(neutralExp.reflectiveQuestion ? { reflectiveQuestion: neutralExp.reflectiveQuestion } : {}),
     };
   }
 
@@ -1910,19 +1888,45 @@ export function analyzeJournal(text: string): EmotionAnalysis {
       : 0;
   const complexity = roundTo(clamp(entropy + arcShiftBonus, 0, 1), 4);
 
-  const title = generateTitle(emotions, arc, overallThemes, hasPriorAnxietyRelief, seed, false);
-  const reflection = generateReflection(emotions, arc, overallThemes, hasPriorAnxietyRelief, seed, false);
-
-  return {
-    primary,
+  const exp = buildExperienceLayer({
+    originalText: safeText,
+    clauses: clauseSummaries,
     emotions,
+    arc,
     valence,
     arousal,
     complexity,
+    entryVad,
+    profile: entryProfile,
+    themes: overallThemes,
+    hasPriorAnxietyRelief,
+    seed,
+    isNeutral: false,
+    correction,
+  });
+
+  const finalEmotions = exp.adjustedEmotions ?? emotions;
+  const finalPrimary = exp.adjustedPrimary ?? primary;
+  const finalArousal = exp.adjustedArousal ?? arousal;
+  const finalComplexity = exp.adjustedComplexity ?? complexity;
+
+  return {
+    primary: finalPrimary,
+    emotions: finalEmotions,
+    valence,
+    arousal: finalArousal,
+    complexity: finalComplexity,
     arc,
-    title,
-    reflection,
+    title: exp.title,
+    reflection: exp.reflection,
     seed,
     wordCount,
+    dimensions: exp.dimensions,
+    states: exp.states,
+    motifs: exp.motifs,
+    relationship: exp.relationship,
+    suggestedComposition: exp.suggestedComposition,
+    moments: exp.moments,
+    ...(exp.reflectiveQuestion ? { reflectiveQuestion: exp.reflectiveQuestion } : {}),
   };
 }

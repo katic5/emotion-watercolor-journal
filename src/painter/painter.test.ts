@@ -1,6 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { EmotionAnalysis, EmotionId, EmotionScore } from '../emotion/types';
+import type {
+  CompositionId,
+  EmotionAnalysis,
+  EmotionId,
+  EmotionScore,
+  ExperienceDimensions,
+  ExperienceMoment,
+  LifeMotifId,
+} from '../emotion/types';
 import {
+  ALL_COMPOSITION_IDS,
   ALL_EMOTION_IDS,
   EMOTION_PALETTES,
   HISTORICAL_PIGMENTS,
@@ -9,6 +18,7 @@ import {
   compositeKMChannel,
   createRng,
   deriveKMChannel,
+  directComposition,
   evaluateKMChannel,
   evaluatePhysicalPigmentThickness,
   getEmotionAmbientColors,
@@ -16,6 +26,7 @@ import {
   getPaperField,
   getPigment,
   glazePigmentOverSubstrate,
+  hitTestPaintedRegion,
   mixPigmentsKM,
   paintEmotion,
   renderEmotionSwatch,
@@ -38,11 +49,51 @@ function makeScore(id: EmotionId, weight: number, intensity = 0.7): EmotionScore
   };
 }
 
+function makeDimensions(overrides: Partial<ExperienceDimensions> = {}): ExperienceDimensions {
+  return {
+    energy: overrides.energy ?? 0.45,
+    intensity: overrides.intensity ?? 0.55,
+    control: overrides.control ?? 0.55,
+    connection: overrides.connection ?? 0.45,
+    clarity: overrides.clarity ?? 0.6,
+    conflict: overrides.conflict ?? 0.25,
+    pace: overrides.pace ?? 0.45,
+    resolution: overrides.resolution ?? 0.55,
+    significance: overrides.significance ?? 0.45,
+  };
+}
+
+function makeMoment(overrides: Partial<ExperienceMoment> = {}): ExperienceMoment {
+  const emotion = overrides.emotion ?? 'calm';
+  return {
+    id: overrides.id ?? 'moment-1',
+    role: overrides.role ?? 'dominant',
+    position: overrides.position ?? 0.5,
+    emotion,
+    state: overrides.state ?? 'stillness',
+    motif: overrides.motif,
+    weight: overrides.weight ?? 1,
+    intensity: overrides.intensity ?? 0.65,
+    headline: overrides.headline ?? `Quiet ${emotion}`,
+    explanation: overrides.explanation ?? `The entry lingered with ${emotion}.`,
+    quote: overrides.quote ?? 'the evening grew quiet',
+  };
+}
+
 function makeAnalysis(overrides: Partial<EmotionAnalysis> = {}): EmotionAnalysis {
   const primary: EmotionId = overrides.primary ?? 'melancholy';
+  const emotions = overrides.emotions ?? [makeScore(primary, 1)];
+  const defaultMoment = makeMoment({
+    id: 'm-1',
+    role: 'dominant',
+    emotion: primary,
+    state: primary === 'melancholy' ? 'loneliness' : primary === 'frustration' ? 'tension' : 'contentment',
+    weight: 1,
+  });
+
   return {
     primary,
-    emotions: overrides.emotions ?? [makeScore(primary, 1)],
+    emotions,
     valence: overrides.valence ?? -0.35,
     arousal: overrides.arousal ?? 0.35,
     complexity: overrides.complexity ?? 0.4,
@@ -54,6 +105,13 @@ function makeAnalysis(overrides: Partial<EmotionAnalysis> = {}): EmotionAnalysis
     reflection: overrides.reflection ?? 'You carried a quiet heaviness with tenderness today.',
     seed: overrides.seed ?? 424242,
     wordCount: overrides.wordCount ?? 36,
+    dimensions: overrides.dimensions ?? makeDimensions(),
+    states: overrides.states ?? [defaultMoment.state],
+    motifs: overrides.motifs ?? [],
+    relationship: overrides.relationship ?? 'singular-focus',
+    suggestedComposition: overrides.suggestedComposition ?? 'descent',
+    moments: overrides.moments ?? [defaultMoment],
+    reflectiveQuestion: overrides.reflectiveQuestion,
   };
 }
 
@@ -68,6 +126,8 @@ function createMockCanvas(width = 600, height = 450): HTMLCanvasElement {
     rotate: vi.fn(),
     clearRect: vi.fn(),
     fillRect: vi.fn(),
+    strokeRect: vi.fn(),
+    fillText: vi.fn(),
     beginPath: vi.fn(),
     closePath: vi.fn(),
     moveTo: vi.fn(),
@@ -95,6 +155,14 @@ function createMockCanvas(width = 600, height = 450): HTMLCanvasElement {
     globalAlpha: 1,
     globalCompositeOperation: 'source-over',
     filter: 'none',
+    imageSmoothingEnabled: true,
+    imageSmoothingQuality: 'high',
+    shadowColor: '',
+    shadowBlur: 0,
+    shadowOffsetY: 0,
+    font: '',
+    textAlign: 'left',
+    textBaseline: 'alphabetic',
   };
 
   return {
@@ -141,7 +209,7 @@ describe('Deterministic PRNG (createRng)', () => {
 });
 
 describe('Emotion palettes, swatches, and ambient colors', () => {
-  it('defines complete palettes and valid hex colors for all 10 emotions', () => {
+  it('defines complete palettes and distinct swatches for all 10 emotions', () => {
     expect(ALL_EMOTION_IDS).toHaveLength(10);
     const seenMotifs = new Set<string>();
     const seenSwatches = new Set<string>();
@@ -150,7 +218,6 @@ describe('Emotion palettes, swatches, and ambient colors', () => {
       const palette = EMOTION_PALETTES[id];
       expect(palette).toBeDefined();
       expect(palette.id).toBe(id);
-
       seenMotifs.add(palette.style.motif);
 
       const swatch = getEmotionSwatchColor(id);
@@ -173,7 +240,7 @@ describe('Emotion palettes, swatches, and ambient colors', () => {
     expect(seenMotifs.size).toBe(10);
     expect(seenSwatches.size).toBe(10);
 
-    // Ensure calm and hope swatches are clearly visually distinct when adjacent in WHAT I HEARD
+    // Ensure calm and hope swatches stay clearly distinct when adjacent in WHAT I HEARD
     const parseRgb = (hex: string) => [
       Number.parseInt(hex.slice(1, 3), 16),
       Number.parseInt(hex.slice(3, 5), 16),
@@ -181,8 +248,7 @@ describe('Emotion palettes, swatches, and ambient colors', () => {
     ];
     const [cr, cg, cb] = parseRgb(getEmotionSwatchColor('calm'));
     const [hr, hg, hb] = parseRgb(getEmotionSwatchColor('hope'));
-    const rgbDist = Math.hypot(cr - hr, cg - hg, cb - hb);
-    expect(rgbDist).toBeGreaterThan(80);
+    expect(Math.hypot(cr - hr, cg - hg, cb - hb)).toBeGreaterThan(80);
   });
 
   it('returns two harmonious ambient hex colors reflecting blended emotions', () => {
@@ -212,149 +278,301 @@ describe('Organic watercolor polygon geometry', () => {
     expect(pts.length).toBeGreaterThan(80);
 
     const radii = pts.map((p) => Math.hypot(p.x, p.y));
-    const minR = Math.min(...radii);
-    const maxR = Math.max(...radii);
-    expect(maxR - minR).toBeGreaterThan(0.2);
+    expect(Math.max(...radii) - Math.min(...radii)).toBeGreaterThan(0.2);
 
-    // Identical seed yields identical organic contour
     const ptsRepeat = generateOrganicPolygon(createRng(777), 10, 4, 0.3);
     expect(ptsRepeat).toEqual(pts);
   });
 });
 
-describe('Composition plan generation & emotional mapping', () => {
-  it('is deterministic for the same seedOffset and varies cleanly on Repaint', () => {
-    const analysis = makeAnalysis({ primary: 'melancholy', seed: 12345 });
-    const planA = buildCompositionPlan(analysis, 0);
-    const planB = buildCompositionPlan(analysis, 0);
-    const repaint = buildCompositionPlan(analysis, 1);
-
-    expect(planA).toEqual(planB);
-    expect(repaint.seed).not.toBe(planA.seed);
-    expect(repaint.blooms[0].cx).not.toBe(planA.blooms[0].cx);
-  });
-
-  it('produces distinctly different choreography across emotions', () => {
-    const melancholy = buildCompositionPlan(
-      makeAnalysis({ primary: 'melancholy', valence: -0.6, arousal: 0.25, seed: 555 })
+describe('Artistic Director (v3): 12 distinct structural compositions & permission to leave out', () => {
+  function planForComposition(comp: CompositionId, seed = 7777) {
+    const emoMap: Record<CompositionId, EmotionId> = {
+      stillness: 'calm',
+      solitude: 'nostalgia',
+      horizon: 'calm',
+      descent: 'melancholy',
+      ascent: 'hope',
+      embrace: 'gratitude',
+      collision: 'frustration',
+      eruption: 'excitement',
+      labyrinth: 'anxiety',
+      passage: 'calm',
+      constellation: 'wonder',
+      fracture: 'frustration',
+    };
+    const primary = emoMap[comp];
+    const moments =
+      comp === 'stillness' || comp === 'solitude'
+        ? [makeMoment({ id: 'm1', role: 'dominant', emotion: primary, position: 0.5, weight: 1 })]
+        : [
+            makeMoment({ id: 'm1', role: 'dominant', emotion: primary, position: 0.2, weight: 0.6 }),
+            makeMoment({ id: 'm2', role: 'supporting', emotion: primary, position: 0.8, weight: 0.4 }),
+          ];
+    return directComposition(
+      makeAnalysis({
+        primary,
+        emotions: [makeScore(primary, 1)],
+        suggestedComposition: comp,
+        relationship: comp === 'passage' ? 'chronological-shift' : 'singular-focus',
+        moments,
+        seed,
+      })
     );
-    const frustration = buildCompositionPlan(
-      makeAnalysis({ primary: 'frustration', valence: -0.7, arousal: 0.85, seed: 555 })
-    );
-    const excitement = buildCompositionPlan(
-      makeAnalysis({ primary: 'excitement', valence: 0.8, arousal: 0.9, seed: 555 })
-    );
-    const calm = buildCompositionPlan(
-      makeAnalysis({ primary: 'calm', valence: 0.4, arousal: 0.15, seed: 555 })
-    );
+  }
 
-    // Melancholy: signature weeping tendrils with large feathery spore halos, zero dry-brush
-    expect(melancholy.tendrils.length).toBeGreaterThanOrEqual(8);
-    expect(melancholy.tendrils.every((t) => t.direction === 'weeping')).toBe(true);
-    expect(melancholy.dryBrushes.length).toBe(0);
+  function estimateBloomArea(plan: ReturnType<typeof directComposition>): number {
+    return plan.blooms.reduce((sum, b) => sum + Math.PI * b.radiusX * b.radiusY, 0);
+  }
 
-    // Frustration: emphatic dry-brush sweeps and dense splatters
-    expect(frustration.dryBrushes.length).toBeGreaterThanOrEqual(4);
-    expect(frustration.splatters.length).toBeGreaterThan(calm.splatters.length * 2);
+  it('produces structurally distinct silhouettes across all 12 compositions (grayscale diversity)', () => {
+    expect(ALL_COMPOSITION_IDS).toHaveLength(12);
+    const plans = Object.fromEntries(
+      ALL_COMPOSITION_IDS.map((c) => [c, planForComposition(c)])
+    ) as Record<CompositionId, ReturnType<typeof directComposition>>;
 
-    // Excitement: vibrant wet strokes & expressive splatters (Sample 2 style)
-    expect(excitement.wetStrokes.length).toBeGreaterThanOrEqual(2);
-    expect(excitement.splatters.length).toBeGreaterThan(melancholy.splatters.length * 2);
+    // 1. Radical restraint & negative space: stillness & solitude leave far more empty paper than collision/eruption
+    expect(plans.stillness.blooms.length).toBeLessThanOrEqual(2);
+    expect(plans.stillness.tendrils.length).toBe(0);
+    expect(plans.stillness.splatters.length).toBe(0);
+    expect(plans.stillness.wetStrokes.length).toBe(0);
+    expect(plans.stillness.dryBrushes.length).toBe(0);
+    expect(estimateBloomArea(plans.stillness)).toBeLessThan(estimateBloomArea(plans.eruption) * 0.45);
+    expect(estimateBloomArea(plans.solitude)).toBeLessThan(estimateBloomArea(plans.collision) * 0.65);
 
-    // Calm: wide horizontal washes (mean radiusX > radiusY) & hushed splatter density
-    const calmAspectAvg =
-      calm.blooms.reduce((acc, b) => acc + b.radiusX / b.radiusY, 0) / calm.blooms.length;
-    expect(calmAspectAvg).toBeGreaterThan(1.15);
-    expect(calm.dryBrushes.length).toBe(0);
-  });
+    // 2. Horizon: ultra-wide flat horizontal bands, zero tendrils, zero splatters
+    const horizonAspect =
+      plans.horizon.blooms.reduce((acc, b) => acc + b.radiusX / b.radiusY, 0) /
+      plans.horizon.blooms.length;
+    expect(horizonAspect).toBeGreaterThan(2.8);
+    expect(plans.horizon.tendrils.length).toBe(0);
+    expect(plans.horizon.splatters.length).toBe(0);
 
-  it('blends multiple detected emotions proportionally rather than painting only primary', () => {
-    const multi = makeAnalysis({
-      primary: 'excitement',
-      emotions: [
-        makeScore('excitement', 0.45),
-        makeScore('anxiety', 0.3),
-        makeScore('hope', 0.25),
-      ],
-      arc: [
-        { position: 0, emotion: 'anxiety', valence: -0.4, arousal: 0.7 },
-        { position: 0.5, emotion: 'excitement', valence: 0.6, arousal: 0.85 },
-        { position: 1, emotion: 'hope', valence: 0.75, arousal: 0.55 },
-      ],
-      complexity: 0.85,
-      arousal: 0.75,
-      seed: 8080,
-    });
+    // 3. Descent vs Ascent: descent sits much lower vertically than ascent
+    const meanCy = (p: ReturnType<typeof directComposition>) =>
+      p.blooms.reduce((acc, b) => acc + b.cy, 0) / p.blooms.length;
+    expect(meanCy(plans.descent)).toBeGreaterThan(0.65);
+    expect(meanCy(plans.descent)).toBeGreaterThan(meanCy(plans.ascent) + 0.14);
+    expect(plans.descent.splatters.length).toBe(0);
 
-    const plan = buildCompositionPlan(multi);
-    const bloomEmotions = new Set(plan.blooms.map((b) => b.emotion));
-    expect(bloomEmotions.size).toBeGreaterThanOrEqual(2);
-    expect(bloomEmotions.has('anxiety')).toBe(true);
-    expect(bloomEmotions.has('hope')).toBe(true);
-  });
+    // 4. Collision: forceful dry-brush & splatters, ZERO flower tendrils
+    expect(plans.collision.dryBrushes.length).toBeGreaterThanOrEqual(4);
+    expect(plans.collision.splatters.length).toBeGreaterThan(60);
+    expect(plans.collision.tendrils.length).toBe(0);
 
-  it('maps emotional arc spatially from left/opening to right/closing across the canvas', () => {
-    // Run across several seeds to verify consistent left->right emotional transition
-    let leftAnxiety = 0;
-    let rightCalm = 0;
-    let leftTotal = 0;
-    let rightTotal = 0;
+    // 5. Embrace: centered nested heart, zero dry-brush, zero splatters, zero tendrils
+    expect(plans.embrace.tendrils.length).toBe(0);
+    expect(plans.embrace.splatters.length).toBe(0);
+    expect(plans.embrace.dryBrushes.length).toBe(0);
+    expect(plans.embrace.wetStrokes.length).toBeGreaterThanOrEqual(2);
 
-    for (let s = 1; s <= 8; s++) {
-      const evolving = makeAnalysis({
-        primary: 'calm',
-        emotions: [makeScore('calm', 0.52), makeScore('anxiety', 0.48)],
-        arc: [
-          { position: 0, emotion: 'anxiety', valence: -0.6, arousal: 0.8 },
-          { position: 0.25, emotion: 'anxiety', valence: -0.4, arousal: 0.7 },
-          { position: 0.75, emotion: 'calm', valence: 0.45, arousal: 0.25 },
-          { position: 1, emotion: 'calm', valence: 0.6, arousal: 0.2 },
-        ],
-        seed: 3000 + s * 97,
-      });
+    // 6. Eruption: generous outward radial splatter, zero weeping tendrils
+    expect(plans.eruption.splatters.length).toBeGreaterThan(150);
+    expect(plans.eruption.tendrils.length).toBe(0);
 
-      const plan = buildCompositionPlan(evolving);
-      for (const bloom of plan.blooms) {
-        if (bloom.arcPosition <= 0.35) {
-          leftTotal++;
-          if (bloom.emotion === 'anxiety') leftAnxiety++;
-        } else if (bloom.arcPosition >= 0.65) {
-          rightTotal++;
-          if (bloom.emotion === 'calm') rightCalm++;
-        }
+    // 7. Labyrinth: dense looping nervous filaments with zero dandelion halos
+    expect(plans.labyrinth.tendrils.length).toBeGreaterThanOrEqual(8);
+    expect(plans.labyrinth.tendrils.every((t) => t.haloOpacity === 0)).toBe(true);
+
+    // 8. Constellation: separated crisp small floating points with minimum pairwise distance
+    expect(plans.constellation.blooms.length).toBeGreaterThanOrEqual(5);
+    for (let i = 0; i < plans.constellation.blooms.length; i++) {
+      for (let j = i + 1; j < plans.constellation.blooms.length; j++) {
+        const a = plans.constellation.blooms[i];
+        const b = plans.constellation.blooms[j];
+        expect(Math.hypot(a.cx - b.cx, a.cy - b.cy)).toBeGreaterThan(0.13);
       }
     }
 
-    expect(leftTotal).toBeGreaterThan(0);
-    expect(rightTotal).toBeGreaterThan(0);
-    expect(leftAnxiety / leftTotal).toBeGreaterThan(0.65);
-    expect(rightCalm / rightTotal).toBeGreaterThan(0.65);
+    // 9. Fracture: crisp unpainted fissure dividing left & right halves + zero flower tendrils
+    expect(plans.fracture.fracture).toBeDefined();
+    expect(plans.fracture.tendrils.length).toBe(0);
+    expect(plans.fracture.dryBrushes.length).toBeGreaterThanOrEqual(2);
   });
 
-  it('handles empty or degenerate analysis gracefully without NaN coordinates', () => {
-    const empty = makeAnalysis({
-      emotions: [],
-      arc: [],
-      seed: Number.NaN,
-      valence: Number.NaN,
-      arousal: Number.NaN,
+  it('separates compositionSeed (intention) from textureSeedOffset (water flow)', () => {
+    const analysis = makeAnalysis({
+      primary: 'hope',
+      suggestedComposition: 'ascent',
+      moments: [
+        makeMoment({ id: 'm1', role: 'dominant', emotion: 'hope', position: 0.25, weight: 0.6 }),
+        makeMoment({ id: 'm2', role: 'supporting', emotion: 'joy', position: 0.8, weight: 0.4 }),
+      ],
+      seed: 55123,
     });
-    const plan = buildCompositionPlan(empty);
-    expect(plan.blooms.length).toBeGreaterThan(0);
-    for (const b of plan.blooms) {
-      expect(Number.isFinite(b.cx)).toBe(true);
-      expect(Number.isFinite(b.cy)).toBe(true);
-      expect(Number.isFinite(b.radiusX)).toBe(true);
-      expect(Number.isFinite(b.radiusY)).toBe(true);
+
+    const flow0 = directComposition(analysis, { compositionSeed: 55123, textureSeedOffset: 0 });
+    const flow1 = directComposition(analysis, { compositionSeed: 55123, textureSeedOffset: 1 });
+    const flow0Repeat = directComposition(analysis, { compositionSeed: 55123, textureSeedOffset: 0 });
+
+    // Deterministic repeat
+    expect(flow0).toEqual(flow0Repeat);
+
+    // Flowing water again preserves the artist's composition intention identically!
+    expect(flow1.compositionId).toBe(flow0.compositionId);
+    expect(flow1.regions).toEqual(flow0.regions);
+    expect(flow1.blooms.length).toBe(flow0.blooms.length);
+    for (let i = 0; i < flow0.blooms.length; i++) {
+      expect(flow1.blooms[i].cx).toBe(flow0.blooms[i].cx);
+      expect(flow1.blooms[i].cy).toBe(flow0.blooms[i].cy);
+      expect(flow1.blooms[i].pigmentId).toBe(flow0.blooms[i].pigmentId);
+      // Organic polygon edge vertices & texture seed vary freshly!
+      expect(flow1.blooms[i].seed).not.toBe(flow0.blooms[i].seed);
+      expect(flow1.blooms[i].vertices).not.toEqual(flow0.blooms[i].vertices);
+    }
+    expect(flow1.textureSeed).not.toBe(flow0.textureSeed);
+  });
+
+  it('preserves simultaneous conflicting emotions in distinct spatial territories (coexisting-tension)', () => {
+    const graduationAndGrief = makeAnalysis({
+      primary: 'joy',
+      emotions: [makeScore('joy', 0.52), makeScore('melancholy', 0.48)],
+      relationship: 'coexisting-tension',
+      suggestedComposition: 'descent',
+      moments: [
+        makeMoment({
+          id: 'grad',
+          role: 'dominant',
+          emotion: 'joy',
+          state: 'pride',
+          motif: 'achievement-light',
+          position: 0.2,
+          weight: 0.52,
+          quote: 'Today I graduated',
+        }),
+        makeMoment({
+          id: 'father',
+          role: 'supporting',
+          emotion: 'melancholy',
+          state: 'grief',
+          motif: 'missing-someone',
+          position: 0.8,
+          weight: 0.48,
+          quote: 'I wish my father had been alive to see it',
+        }),
+      ],
+      seed: 9090,
+    });
+
+    const plan = directComposition(graduationAndGrief);
+    expect(plan.regions).toHaveLength(2);
+    const [rGrad, rGrief] = plan.regions;
+    // Vertically separated distinct territories: radiant upper gold vs grounded lower indigo!
+    expect(rGrad.bounds.cy).toBeLessThan(0.4);
+    expect(rGrief.bounds.cy).toBeGreaterThan(0.62);
+    expect(Math.abs(rGrief.bounds.cy - rGrad.bounds.cy)).toBeGreaterThan(0.28);
+    expect(rGrad.pigmentId).not.toBe(rGrief.pigmentId);
+  });
+
+  it('strictly reverses left-to-right spatial order when chronological arc reverses', () => {
+    const anxiousToCalm = makeAnalysis({
+      primary: 'calm',
+      emotions: [makeScore('calm', 0.52), makeScore('anxiety', 0.48)],
+      relationship: 'chronological-shift',
+      suggestedComposition: 'passage',
+      moments: [
+        makeMoment({ id: 'm1', role: 'supporting', emotion: 'anxiety', state: 'overwhelm', position: 0.1, weight: 0.48 }),
+        makeMoment({ id: 'm2', role: 'dominant', emotion: 'calm', state: 'relief', position: 0.9, weight: 0.52 }),
+      ],
+      seed: 4444,
+    });
+    const calmToAnxious = makeAnalysis({
+      primary: 'anxiety',
+      emotions: [makeScore('anxiety', 0.52), makeScore('calm', 0.48)],
+      relationship: 'chronological-shift',
+      suggestedComposition: 'passage',
+      moments: [
+        makeMoment({ id: 'm1', role: 'supporting', emotion: 'calm', state: 'stillness', position: 0.1, weight: 0.48 }),
+        makeMoment({ id: 'm2', role: 'dominant', emotion: 'anxiety', state: 'overwhelm', position: 0.9, weight: 0.52 }),
+      ],
+      seed: 4444,
+    });
+
+    const p1 = directComposition(anxiousToCalm);
+    const p2 = directComposition(calmToAnxious);
+
+    const p1Anx = p1.regions.find((r) => r.emotion === 'anxiety')!;
+    const p1Calm = p1.regions.find((r) => r.emotion === 'calm')!;
+    const p2Anx = p2.regions.find((r) => r.emotion === 'anxiety')!;
+    const p2Calm = p2.regions.find((r) => r.emotion === 'calm')!;
+
+    expect(p1Anx.bounds.cx).toBeLessThan(0.4);
+    expect(p1Calm.bounds.cx).toBeGreaterThan(0.6);
+    expect(p2Calm.bounds.cx).toBeLessThan(0.4);
+    expect(p2Anx.bounds.cx).toBeGreaterThan(0.6);
+  });
+
+  it('supports all 10 abstract life motifs cleanly with zero em-dashes in visualRationale', () => {
+    const allMotifs: readonly LifeMotifId[] = [
+      'work-rhythm',
+      'family-warmth',
+      'reading-solitude',
+      'missing-someone',
+      'decision-fork',
+      'love-intertwine',
+      'interrupted-effort',
+      'recovery-return',
+      'uncertainty-mist',
+      'achievement-light',
+    ];
+
+    for (const motif of allMotifs) {
+      const plan = directComposition(
+        makeAnalysis({
+          primary: 'calm',
+          suggestedComposition: 'passage',
+          moments: [makeMoment({ id: 'm1', emotion: 'calm', motif, weight: 1 })],
+          seed: 3131,
+        })
+      );
+      expect(plan.regions).toHaveLength(1);
+      expect(plan.regions[0].visualRationale.length).toBeGreaterThan(20);
+      expect(plan.regions[0].visualRationale).not.toContain('—');
+      expect(plan.regions[0].visualRationale).not.toContain(' – ');
+      if (motif === 'work-rhythm') {
+        expect(plan.wetStrokes.length).toBeGreaterThanOrEqual(5);
+      }
     }
   });
 
-  it('keeps all wet brushstrokes smoothly curved with zero hard L-corners across seeds', () => {
-    for (const emotion of ['joy', 'excitement', 'frustration', 'anxiety', 'gratitude'] as const) {
-      for (let s = 0; s < 12; s++) {
-        const plan = buildCompositionPlan(
-          makeAnalysis({ primary: emotion, arousal: 0.78, seed: 1000 + s * 313 }),
-          s
+  it('hit-tests painted regions accurately and returns null on empty paper', () => {
+    const plan = directComposition(
+      makeAnalysis({
+        primary: 'calm',
+        relationship: 'chronological-shift',
+        suggestedComposition: 'passage',
+        moments: [
+          makeMoment({ id: 'work', role: 'supporting', emotion: 'joy', state: 'focus', motif: 'work-rhythm', position: 0.1, weight: 0.35 }),
+          makeMoment({ id: 'rest', role: 'dominant', emotion: 'calm', state: 'fatigue', position: 0.5, weight: 0.4 }),
+          makeMoment({ id: 'home', role: 'accent', emotion: 'gratitude', state: 'intimacy', motif: 'family-warmth', position: 0.9, weight: 0.25 }),
+        ],
+        seed: 2026,
+      })
+    );
+
+    expect(plan.regions).toHaveLength(3);
+    for (const r of plan.regions) {
+      const hit = hitTestPaintedRegion(plan.regions, r.bounds.cx, r.bounds.cy);
+      expect(hit?.id).toBe(r.id);
+    }
+    // Far upper corner empty paper returns null
+    expect(hitTestPaintedRegion(plan.regions, 0.04, 0.04)).toBeNull();
+  });
+
+  it('keeps all wet brushstrokes smoothly curved with zero hard L-corners across compositions', () => {
+    for (const comp of ALL_COMPOSITION_IDS) {
+      for (let s = 0; s < 5; s++) {
+        const plan = directComposition(
+          makeAnalysis({
+            primary: 'excitement',
+            suggestedComposition: comp,
+            moments: [
+              makeMoment({ id: 'm1', role: 'dominant', emotion: 'excitement', position: 0.25, weight: 0.6 }),
+              makeMoment({ id: 'm2', role: 'supporting', emotion: 'hope', position: 0.75, weight: 0.4 }),
+            ],
+            seed: 1000 + s * 313,
+          }),
+          { textureSeedOffset: s }
         );
         for (const stroke of plan.wetStrokes) {
           const pts = stroke.points;
@@ -371,21 +589,52 @@ describe('Composition plan generation & emotional mapping', () => {
             const v2y = pts[i + 1].y - pts[i].y;
             const mag = Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y);
             if (mag > 1e-6) {
-              const cosTurn = (v1x * v2x + v1y * v2y) / mag;
-              // Deflection between adjacent segments must stay gentle (never a 90-degree L-kink)
-              expect(cosTurn).toBeGreaterThan(0.65);
+              expect((v1x * v2x + v1y * v2y) / mag).toBeGreaterThan(0.65);
             }
           }
         }
       }
     }
   });
+
+  it('handles empty or legacy v1/v2 analyses gracefully without NaN coordinates', () => {
+    const legacy = {
+      primary: 'calm',
+      emotions: [],
+      valence: Number.NaN,
+      arousal: Number.NaN,
+      complexity: Number.NaN,
+      arc: [],
+      title: 'Legacy',
+      reflection: 'Quiet.',
+      seed: Number.NaN,
+      wordCount: 0,
+    } as unknown as EmotionAnalysis;
+
+    const plan = buildCompositionPlan(legacy);
+    expect(plan.regions.length).toBeGreaterThanOrEqual(1);
+    expect(plan.blooms.length).toBeGreaterThan(0);
+    for (const b of plan.blooms) {
+      expect(Number.isFinite(b.cx)).toBe(true);
+      expect(Number.isFinite(b.cy)).toBe(true);
+      expect(Number.isFinite(b.radiusX)).toBe(true);
+      expect(Number.isFinite(b.radiusY)).toBe(true);
+    }
+  });
 });
 
-describe('Public canvas painting APIs', () => {
-  it('renders synchronously when animate is false and fires callbacks once', () => {
+describe('Public canvas painting APIs & explorable PaintHandle', () => {
+  it('exposes regions, compositionId, hitTestRegion, and spotlight toggle cleanly', () => {
     const canvas = createMockCanvas(800, 600);
-    const analysis = makeAnalysis({ primary: 'joy' });
+    const analysis = makeAnalysis({
+      primary: 'joy',
+      suggestedComposition: 'passage',
+      relationship: 'chronological-shift',
+      moments: [
+        makeMoment({ id: 'm1', role: 'dominant', emotion: 'joy', position: 0.2, weight: 0.6 }),
+        makeMoment({ id: 'm2', role: 'supporting', emotion: 'calm', position: 0.8, weight: 0.4 }),
+      ],
+    });
     const onProgress = vi.fn();
     const onComplete = vi.fn();
 
@@ -397,8 +646,16 @@ describe('Public canvas painting APIs', () => {
 
     expect(onProgress).toHaveBeenCalledWith(1);
     expect(onComplete).toHaveBeenCalledTimes(1);
+    expect(handle.getCompositionId()).toBe('passage');
+    const regions = handle.getRegions();
+    expect(regions).toHaveLength(2);
 
-    // finishNow and cancel must be safe and idempotent after completion
+    const hit = handle.hitTestRegion(regions[0].bounds.cx, regions[0].bounds.cy);
+    expect(hit?.id).toBe(regions[0].id);
+
+    expect(() => handle.setSpotlightRegion(regions[0].id)).not.toThrow();
+    expect(() => handle.setSpotlightRegion(null)).not.toThrow();
+
     handle.finishNow();
     handle.cancel();
     expect(onComplete).toHaveBeenCalledTimes(1);
@@ -412,6 +669,28 @@ describe('Public canvas painting APIs', () => {
     for (let i = 0; i < ALL_EMOTION_IDS.length; i++) {
       expect(() => renderEmotionSwatch(swatchCanvas, ALL_EMOTION_IDS[i], 42, i)).not.toThrow();
     }
+
+    // Explicit pigmentId renders that exact mineral pigment (e.g., Yellow Ochre vs Natural Indigo)
+    const sampleCenterRgb = (pigmentId: 'yellow_ochre' | 'natural_indigo') => {
+      let captured: ImageData | null = null;
+      const c = createMockCanvas(48, 48);
+      const mockCtx = c.getContext('2d') as unknown as { putImageData: ReturnType<typeof vi.fn> };
+      mockCtx.putImageData.mockImplementation((img: ImageData) => {
+        captured = img;
+      });
+      renderEmotionSwatch(c, 'hope', 11, 0, pigmentId);
+      expect(captured).not.toBeNull();
+      const img = captured as unknown as ImageData;
+      const idx = (24 * 48 + 24) * 4;
+      return { r: img.data[idx], g: img.data[idx + 1], b: img.data[idx + 2], a: img.data[idx + 3] };
+    };
+
+    const ochre = sampleCenterRgb('yellow_ochre');
+    const indigo = sampleCenterRgb('natural_indigo');
+    expect(ochre.a).toBeGreaterThan(200);
+    expect(indigo.a).toBeGreaterThan(200);
+    expect(ochre.r).toBeGreaterThan(ochre.b + 40);
+    expect(indigo.b).toBeGreaterThan(indigo.r + 15);
   });
 });
 
@@ -443,33 +722,27 @@ describe('Kubelka-Munk 6-band spectral physics & historical pigments', () => {
     const ultramarine = getPigment('french_ultramarine');
     const rose = getPigment('quinacridone_rose');
 
-    // Direct KM pigment mixture: Yellow Ochre (PY43) + Cerulean (PB35) -> Green
     const mixedOchreCerulean = mixPigmentsKM(ochre, 0.5, cerulean, 0.5, 1.2);
     expect(mixedOchreCerulean.rgb.g).toBeGreaterThan(mixedOchreCerulean.rgb.r + 12);
     expect(mixedOchreCerulean.rgb.g).toBeGreaterThan(mixedOchreCerulean.rgb.b + 12);
 
-    // Layered two-pass glazing: Nickel Azo Gold (PY150) glazed over Cerulean (PB35) -> Vibrant Green
     const bluePass = glazePigmentOverSubstrate(cerulean, 0.9, PAPER_SPECTRUM);
     const glazedGreen = spectralToRgb(glazePigmentOverSubstrate(honey, 0.9, bluePass));
     expect(glazedGreen.g).toBeGreaterThan(glazedGreen.r + 20);
     expect(glazedGreen.g).toBeGreaterThan(glazedGreen.b + 20);
 
-    // Yellow + French Ultramarine (PB29) -> Natural sap/moss green
     const mixedHoneyUltra = mixPigmentsKM(honey, 0.55, ultramarine, 0.45, 1.1);
     expect(mixedHoneyUltra.rgb.g).toBeGreaterThan(mixedHoneyUltra.rgb.r + 8);
     expect(mixedHoneyUltra.rgb.g).toBeGreaterThan(mixedHoneyUltra.rgb.b + 8);
 
-    // Quinacridone Rose (PV19) + Yellow Ochre (PY43) -> Warm coral-orange
     const mixedCoral = mixPigmentsKM(rose, 0.5, ochre, 0.5, 1.1);
     expect(mixedCoral.rgb.r).toBeGreaterThan(mixedCoral.rgb.g + 30);
     expect(mixedCoral.rgb.g).toBeGreaterThan(mixedCoral.rgb.b + 15);
 
-    // Quinacridone Rose (PV19) + French Ultramarine (PB29) -> Radiant amethyst violet
     const mixedViolet = mixPigmentsKM(rose, 0.5, ultramarine, 0.5, 1.1);
     expect(mixedViolet.rgb.b).toBeGreaterThan(mixedViolet.rgb.g + 25);
     expect(mixedViolet.rgb.r).toBeGreaterThan(mixedViolet.rgb.g + 15);
 
-    // Verify all historical pigments in the catalog have valid physical K/S parameters
     expect(Object.keys(HISTORICAL_PIGMENTS).length).toBeGreaterThanOrEqual(20);
   });
 });
@@ -511,7 +784,6 @@ describe('Cold-press cotton paper heightfield, granulation & capillary backrun p
     expect(std).toBeGreaterThan(0.1);
     expect(valleyCount).toBeGreaterThan(100);
     expect(peakCount).toBeGreaterThan(100);
-    // Curtis et al. (1997): deep cotton valleys have higher fluid absorption capacity than raised peaks
     expect(valleyCapSum / valleyCount).toBeGreaterThan(peakCapSum / peakCount + 0.3);
 
     const sampled = samplePaperHeight(fieldA, 12.4, 37.8);
@@ -520,10 +792,9 @@ describe('Cold-press cotton paper heightfield, granulation & capillary backrun p
   });
 
   it('granulates mineral pigments into paper valleys and concentrates capillary backrun rims', () => {
-    const ultra = getPigment('french_ultramarine'); // Heavy granulating mineral PB29
-    const rose = getPigment('quinacridone_rose');   // Smooth staining dye PV19
+    const ultra = getPigment('french_ultramarine');
+    const rose = getPigment('quinacridone_rose');
 
-    // Granulation test: compare thickness in deep valley (H=0.15) vs raised peak (H=0.85)
     const ultraValley = evaluatePhysicalPigmentThickness({
       role: 'focal',
       rNorm: 0.45,
@@ -582,8 +853,6 @@ describe('Cold-press cotton paper heightfield, granulation & capillary backrun p
     expect(ultraContrast).toBeGreaterThan(2.0);
     expect(ultraContrast).toBeGreaterThan(roseContrast * 1.5);
 
-    // Capillary edge darkening test: rim (rNorm=0.88) concentrates higher pigment than interior (0.50),
-    // and dampens naturally when meeting already-wet paper (tarashikomi)
     const dryInterior = evaluatePhysicalPigmentThickness({
       role: 'focal',
       rNorm: 0.5,
