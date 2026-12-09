@@ -1,0 +1,1928 @@
+import type { ArcPoint, EmotionAnalysis, EmotionId, EmotionScore } from './types';
+import {
+  COMMON_ACRONYMS,
+  CONTEXT_THEME_WORDS,
+  CONTRASTIVE_CONJUNCTIONS,
+  DIMINISHERS,
+  EMOTION_COPY_BANK,
+  EMOTION_IDS,
+  EMOTION_LABELS,
+  EMOTION_PROFILES,
+  IDIOM_LEXICON,
+  INTENSIFIERS,
+  NEGATION_REDIRECT,
+  NEGATION_STOPPERS,
+  NEGATION_WORDS,
+  NEUTRAL_REFLECTIONS,
+  NEUTRAL_TITLES,
+  PAIR_REFLECTIONS,
+  PAIR_TITLES,
+  SINGLE_REFLECTIONS,
+  SINGLE_TITLES,
+  STEM_LEXICON,
+  TITLE_ADJECTIVES,
+  TITLE_NOUNS,
+  WORD_LEXICON,
+  type ContextTheme,
+  type EmotionWeights,
+  type IdiomEntry,
+} from './lexicon';
+import {
+  EMOTION_VAD,
+  IMPLICIT_IMAGERY_PATTERNS,
+  LITERARY_LEMMA_LEXICON,
+  applyPlutchikDyads,
+  computeVadResonance,
+  extractPsycholinguisticProfile,
+  hasSarcasticFrictionContext,
+  lemmatizeCandidates,
+  weightsToVad,
+  type VadVector,
+} from './psycholinguistics';
+
+export { EMOTION_LABELS };
+
+interface Token {
+  raw: string;
+  lower: string;
+  start: number;
+  end: number;
+  isAllCaps: boolean;
+  isElongated: boolean;
+}
+
+interface ClauseSegment {
+  text: string;
+  start: number;
+  end: number;
+  sentenceIndex: number;
+  clauseIndexInSentence: number;
+  startsWithContrastive: boolean;
+  followsConcessive: boolean;
+  tokens: Token[];
+}
+
+interface EvidenceSpan {
+  emotion: EmotionId;
+  score: number;
+  clauseIndex: number;
+  matchStart: number;
+  matchEnd: number;
+  fromNegation: boolean;
+}
+
+interface ClauseAnalysis {
+  segment: ClauseSegment;
+  scores: Record<EmotionId, number>;
+  suppressed: Set<EmotionId>;
+  arousalDelta: number;
+  vad: VadVector;
+  vadWeight: number;
+  evidence: EvidenceSpan[];
+  weightMultiplier: number;
+}
+
+interface IndexedPhrase {
+  entry: IdiomEntry;
+  words: string[];
+  vad?: VadVector;
+  sarcasticOnly?: boolean;
+}
+
+const SARCASTIC_PRAISE_ENTRIES: readonly IndexedPhrase[] = [
+  'oh great',
+  'just great',
+  'just wonderful',
+  'just fantastic',
+  'just awesome',
+  'just what i needed',
+  'how lovely',
+  'how wonderful',
+  'love it when',
+  'nothing better than',
+  'thrilled to spend',
+  'so glad another',
+].map((phrase) => ({
+  entry: {
+    phrase,
+    weights: { frustration: 1.55 },
+    arousalDelta: 0.1,
+    selfContainedNegation: true,
+  },
+  words: phrase.split(' '),
+  vad: { valence: -0.76, arousal: 0.78, dominance: 0.72 },
+  sarcasticOnly: true,
+}));
+
+const IDIOM_INDEX: Map<string, IndexedPhrase[]> = buildIdiomIndex();
+
+function buildIdiomIndex(): Map<string, IndexedPhrase[]> {
+  const index = new Map<string, IndexedPhrase[]>();
+  const addItem = (item: IndexedPhrase) => {
+    const first = item.words[0];
+    const bucket = index.get(first) ?? [];
+    bucket.push(item);
+    index.set(first, bucket);
+  };
+
+  for (const item of SARCASTIC_PRAISE_ENTRIES) {
+    addItem(item);
+  }
+  for (const entry of IDIOM_LEXICON) {
+    addItem({ entry, words: entry.phrase.toLowerCase().split(' ') });
+  }
+  for (const img of IMPLICIT_IMAGERY_PATTERNS) {
+    addItem({
+      entry: {
+        phrase: img.phrase,
+        weights: img.weights,
+        selfContainedNegation: img.selfContainedNegation,
+      },
+      words: img.phrase.toLowerCase().split(' '),
+      vad: img.vad,
+    });
+  }
+
+  for (const bucket of index.values()) {
+    bucket.sort((a, b) => {
+      if (b.words.length !== a.words.length) return b.words.length - a.words.length;
+      return (b.sarcasticOnly ? 1 : 0) - (a.sarcasticOnly ? 1 : 0);
+    });
+  }
+  return index;
+}
+
+function createZeroScores(): Record<EmotionId, number> {
+  return {
+    joy: 0,
+    excitement: 0,
+    calm: 0,
+    gratitude: 0,
+    hope: 0,
+    nostalgia: 0,
+    melancholy: 0,
+    anxiety: 0,
+    frustration: 0,
+    wonder: 0,
+  };
+}
+
+function clamp(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.max(min, Math.min(max, value));
+}
+
+function roundTo(value: number, digits = 4): number {
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+}
+
+/**
+ * Deterministic positive 32-bit FNV-1a integer hash derived from normalized text.
+ */
+function computeSeed(text: string): number {
+  const normalized = text.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!normalized) return 104729;
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < normalized.length; i += 1) {
+    hash ^= normalized.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  const positive = (hash >>> 0) % 2147483646;
+  return positive + 1;
+}
+
+/**
+ * Normalize curly quotes 1-to-1 so character offsets stay identical to originalText.
+ */
+function normalizeQuotesKeepOffsets(text: string): string {
+  return text.replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"');
+}
+
+function tokenizeSlice(originalText: string, normText: string, sliceStart: number, sliceEnd: number): Token[] {
+  const tokens: Token[] = [];
+  const slice = normText.slice(sliceStart, sliceEnd);
+  const regex = /(?:\d+[A-Za-z]+|[A-Za-z]+(?:'[A-Za-z]+)?)/g;
+  let match: RegExpExecArray | null = regex.exec(slice);
+  while (match !== null) {
+    const start = sliceStart + match.index;
+    const end = start + match[0].length;
+    const raw = originalText.slice(start, end);
+    const lower = match[0].toLowerCase();
+    const isAllCaps =
+      raw.length >= 3 &&
+      raw === raw.toUpperCase() &&
+      /[A-Z]/.test(raw) &&
+      !COMMON_ACRONYMS.has(raw);
+    const isElongated = /(.)\1{2,}/i.test(lower);
+    tokens.push({ raw, lower, start, end, isAllCaps, isElongated });
+    match = regex.exec(slice);
+  }
+  return tokens;
+}
+
+const CLAUSE_SPLIT_CONJUNCTIONS = new Set<string>([
+  'but',
+  'however',
+  'yet',
+  'though',
+  'although',
+  'until',
+  'instead',
+  'nonetheless',
+  'nevertheless',
+  'while',
+  'whereas',
+]);
+
+const SUBJECT_STARTERS = new Set<string>([
+  'i',
+  "i'm",
+  "i've",
+  "i'd",
+  "i'll",
+  'we',
+  "we're",
+  "we've",
+  'it',
+  "it's",
+  'my',
+  'they',
+  "they're",
+  'she',
+  'he',
+  'everything',
+  'everyone',
+  'nothing',
+  'when',
+  'then',
+]);
+
+const LAUGH_VERBS = new Set<string>([
+  'laugh',
+  'laughed',
+  'laughing',
+  'smile',
+  'smiled',
+  'smiling',
+  'grin',
+  'grinned',
+  'grinning',
+  'giggle',
+  'giggled',
+  'giggling',
+  'chuckle',
+  'chuckled',
+]);
+
+const CONCESSIVE_STARTERS = new Set<string>(['although', 'though', 'while']);
+
+/**
+ * Split text into sentences and then clauses while preserving exact original character indices.
+ */
+function segmentText(originalText: string, normText: string): {
+  sentences: Array<{ text: string; start: number; end: number }>;
+  clauses: ClauseSegment[];
+} {
+  const sentences: Array<{ text: string; start: number; end: number }> = [];
+  const sentenceRegex = /[^.!?\n\u2026]+(?:[.!?\u2026]+|$)/g;
+  let sMatch: RegExpExecArray | null = sentenceRegex.exec(normText);
+
+  while (sMatch !== null) {
+    const rawSeg = sMatch[0];
+    const leadTrim = rawSeg.length - rawSeg.trimStart().length;
+    const trailTrim = rawSeg.length - rawSeg.trimEnd().length;
+    const start = sMatch.index + leadTrim;
+    const end = sMatch.index + rawSeg.length - trailTrim;
+    if (end > start) {
+      const text = originalText.slice(start, end);
+      if (/[A-Za-z0-9]/.test(text)) {
+        sentences.push({ text, start, end });
+      }
+    }
+    sMatch = sentenceRegex.exec(normText);
+  }
+
+  const clauses: ClauseSegment[] = [];
+
+  sentences.forEach((sentence, sentenceIndex) => {
+    // First split on strong clause punctuation (; : — – -- or comma)
+    const roughRanges: Array<{ start: number; end: number }> = [];
+    const punctRegex = /[^,;:\u2014\u2013]+/g;
+    const slice = normText.slice(sentence.start, sentence.end);
+    let pMatch: RegExpExecArray | null = punctRegex.exec(slice);
+    while (pMatch !== null) {
+      const part = pMatch[0];
+      // Also split on double-hyphen "--"
+      const subParts = part.split('--');
+      let offset = pMatch.index;
+      for (const sub of subParts) {
+        const lTrim = sub.length - sub.trimStart().length;
+        const rTrim = sub.length - sub.trimEnd().length;
+        const absStart = sentence.start + offset + lTrim;
+        const absEnd = sentence.start + offset + sub.length - rTrim;
+        if (absEnd > absStart) {
+          roughRanges.push({ start: absStart, end: absEnd });
+        }
+        offset += sub.length + 2;
+      }
+      pMatch = punctRegex.exec(slice);
+    }
+
+    // Merge tiny comma fragments (1 word unless it carries emotional meaning like "exhausted" or "relieved")
+    const mergedRanges: Array<{ start: number; end: number }> = [];
+    for (const range of roughRanges) {
+      const toks = tokenizeSlice(originalText, normText, range.start, range.end);
+      if (toks.length === 0) continue;
+      if (
+        mergedRanges.length > 0 &&
+        toks.length === 1 &&
+        !lookupWordWeights(toks[0].lower) &&
+        !NEGATION_WORDS.has(toks[0].lower)
+      ) {
+        mergedRanges[mergedRanges.length - 1].end = range.end;
+      } else {
+        mergedRanges.push({ ...range });
+      }
+    }
+
+    // Further split long compound clauses on inline contrastive markers or "and <subject>"
+    const finalRanges: Array<{ start: number; end: number }> = [];
+    for (const range of mergedRanges) {
+      const toks = tokenizeSlice(originalText, normText, range.start, range.end);
+      let currentStart = range.start;
+      let wordsSinceSplit = 0;
+
+      for (let i = 0; i < toks.length; i += 1) {
+        const w = toks[i].lower;
+        const remaining = toks.length - i;
+
+        const isLaughUntil =
+          w === 'until' &&
+          toks.slice(Math.max(0, i - 4), i).some((t) => LAUGH_VERBS.has(t.lower));
+
+        const isInlineContrast =
+          wordsSinceSplit >= 2 &&
+          remaining >= 2 &&
+          CLAUSE_SPLIT_CONJUNCTIONS.has(w) &&
+          !isLaughUntil &&
+          !(w === 'still' && i > 0 && (toks[i - 1].lower === 'am' || toks[i - 1].lower === 'is' || toks[i - 1].lower === 'was'));
+
+        const isThenPivot =
+          wordsSinceSplit >= 3 &&
+          remaining >= 3 &&
+          (w === 'then' || w === 'finally' || w === 'eventually');
+
+        const isCompoundAndSubject =
+          wordsSinceSplit >= 3 &&
+          remaining >= 4 &&
+          w === 'and' &&
+          SUBJECT_STARTERS.has(toks[i + 1].lower);
+
+        if (isInlineContrast || isThenPivot || isCompoundAndSubject) {
+          const prevEnd = toks[i - 1].end;
+          if (prevEnd > currentStart) {
+            finalRanges.push({ start: currentStart, end: prevEnd });
+          }
+          currentStart = toks[i].start;
+          wordsSinceSplit = 1;
+        } else {
+          wordsSinceSplit += 1;
+        }
+      }
+
+      if (range.end > currentStart) {
+        finalRanges.push({ start: currentStart, end: range.end });
+      }
+    }
+
+    let previousWasConcessive = false;
+    finalRanges.forEach((range, clauseIndexInSentence) => {
+      const tokens = tokenizeSlice(originalText, normText, range.start, range.end);
+      if (tokens.length === 0) return;
+      const firstWord = tokens[0].lower;
+      const secondWord = tokens[1]?.lower ?? '';
+      const startsWithContrastive =
+        CONTRASTIVE_CONJUNCTIONS.has(firstWord) ||
+        (firstWord === 'and' && CONTRASTIVE_CONJUNCTIONS.has(secondWord)) ||
+        (firstWord === 'then' && (secondWord === 'finally' || clauseIndexInSentence > 0));
+      const isConcessive =
+        CONCESSIVE_STARTERS.has(firstWord) ||
+        (firstWord === 'even' && secondWord === 'though');
+
+      clauses.push({
+        text: originalText.slice(range.start, range.end),
+        start: range.start,
+        end: range.end,
+        sentenceIndex,
+        clauseIndexInSentence,
+        startsWithContrastive,
+        followsConcessive: previousWasConcessive,
+        tokens,
+      });
+
+      previousWasConcessive = isConcessive;
+    });
+  });
+
+  return { sentences, clauses };
+}
+
+function collapseElongation(word: string): string[] {
+  const forms: string[] = [];
+  if (/(.)\1{2,}/.test(word)) {
+    const doubleCollapsed = word.replace(/(.)\1{2,}/g, '$1$1');
+    const singleCollapsed = word.replace(/(.)\1{2,}/g, '$1');
+    if (doubleCollapsed !== word) forms.push(doubleCollapsed);
+    if (singleCollapsed !== word && singleCollapsed !== doubleCollapsed) forms.push(singleCollapsed);
+  }
+  return forms;
+}
+
+function generateInflectionCandidates(word: string): string[] {
+  const candidates: string[] = [];
+  if (word.length <= 3) return candidates;
+
+  if (word.endsWith('ies') && word.length > 4) {
+    candidates.push(`${word.slice(0, -3)}y`);
+  }
+  if (word.endsWith('ied') && word.length > 4) {
+    candidates.push(`${word.slice(0, -3)}y`);
+  }
+  if (word.endsWith('ing') && word.length > 5) {
+    const base = word.slice(0, -3);
+    candidates.push(base, `${base}e`);
+    if (base.length >= 3 && base[base.length - 1] === base[base.length - 2]) {
+      candidates.push(base.slice(0, -1));
+    }
+    if (base.endsWith('ck')) {
+      candidates.push(base.slice(0, -1));
+    }
+  }
+  if (word.endsWith('ed') && word.length > 4) {
+    const base = word.slice(0, -2);
+    candidates.push(base, `${base}e`);
+    if (base.length >= 3 && base[base.length - 1] === base[base.length - 2]) {
+      candidates.push(base.slice(0, -1));
+    }
+  }
+  if (word.endsWith('ly') && word.length > 4) {
+    const base = word.slice(0, -2);
+    candidates.push(base);
+    if (base.endsWith('i')) {
+      candidates.push(`${base.slice(0, -1)}y`);
+    }
+  }
+  if (word.endsWith('ness') && word.length > 6) {
+    const base = word.slice(0, -4);
+    candidates.push(base);
+    if (base.endsWith('i')) {
+      candidates.push(`${base.slice(0, -1)}y`);
+    }
+  }
+  if (word.endsWith('est') && word.length > 5) {
+    const base = word.slice(0, -3);
+    candidates.push(base, `${base}e`);
+    if (base.endsWith('i')) {
+      candidates.push(`${base.slice(0, -1)}y`);
+    }
+  }
+  if (word.endsWith('er') && word.length > 4) {
+    const base = word.slice(0, -2);
+    candidates.push(base, `${base}e`);
+    if (base.endsWith('i')) {
+      candidates.push(`${base.slice(0, -1)}y`);
+    }
+  }
+  if (word.endsWith('es') && word.length > 4) {
+    candidates.push(word.slice(0, -2), word.slice(0, -1));
+  } else if (word.endsWith('s') && !word.endsWith('ss') && word.length > 3) {
+    candidates.push(word.slice(0, -1));
+  }
+
+  return candidates;
+}
+
+function lookupWordWeights(word: string): EmotionWeights | null {
+  if (WORD_LEXICON[word]) return WORD_LEXICON[word];
+  if (LITERARY_LEMMA_LEXICON[word]) return LITERARY_LEMMA_LEXICON[word];
+
+  for (const collapsed of collapseElongation(word)) {
+    if (WORD_LEXICON[collapsed]) return WORD_LEXICON[collapsed];
+    if (LITERARY_LEMMA_LEXICON[collapsed]) return LITERARY_LEMMA_LEXICON[collapsed];
+  }
+
+  for (const candidate of lemmatizeCandidates(word)) {
+    if (WORD_LEXICON[candidate]) return WORD_LEXICON[candidate];
+    if (LITERARY_LEMMA_LEXICON[candidate]) return LITERARY_LEMMA_LEXICON[candidate];
+  }
+
+  for (const candidate of generateInflectionCandidates(word)) {
+    if (WORD_LEXICON[candidate]) return WORD_LEXICON[candidate];
+    if (LITERARY_LEMMA_LEXICON[candidate]) return LITERARY_LEMMA_LEXICON[candidate];
+  }
+
+  if (word.length >= 6) {
+    for (const stem of STEM_LEXICON) {
+      if (word.startsWith(stem.prefix)) {
+        return stem.weights;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Inspect preceding tokens inside the same clause for negation, intensifiers, and diminishers.
+ */
+function inspectPrecedingModifiers(
+  tokens: Token[],
+  targetIndex: number,
+  nonNegatingIndices: Set<number>,
+  hyperboleBoostIndices: Map<number, number>
+): { negated: boolean; strongNegation: boolean; multiplier: number } {
+  let negated = false;
+  let strongNegation = false;
+  let multiplier = 1.0;
+
+  // Check for "not ... at all" after target word too
+  const next1 = tokens[targetIndex + 1]?.lower;
+  const next2 = tokens[targetIndex + 2]?.lower;
+  const hasTrailingAtAll = next1 === 'at' && next2 === 'all';
+
+  const lookbackStart = Math.max(0, targetIndex - 4);
+  for (let k = targetIndex - 1; k >= lookbackStart; k -= 1) {
+    const rawWord = tokens[k].lower;
+    const collapsed = collapseElongation(rawWord)[0] ?? rawWord;
+
+    // Stop negation and modifier search if a clause stopper sits between k and targetIndex
+    if (NEGATION_STOPPERS.has(rawWord)) {
+      break;
+    }
+
+    // Check hyperbolic boost (e.g. "never felt so <happy>")
+    const hyperBoost = hyperboleBoostIndices.get(k);
+    if (hyperBoost) {
+      multiplier *= hyperBoost;
+      continue;
+    }
+
+    // Check "at all" right before target (e.g. "not at all anxious")
+    if (rawWord === 'all' && k > 0 && tokens[k - 1].lower === 'at') {
+      strongNegation = true;
+      continue;
+    }
+
+    // Check "a little" / "a bit" / "kind of" / "sort of"
+    if (targetIndex - k <= 3) {
+      if ((rawWord === 'little' || rawWord === 'bit') && k > 0 && tokens[k - 1].lower === 'a') {
+        multiplier *= 0.6;
+        continue;
+      }
+      if (rawWord === 'of' && k > 0 && (tokens[k - 1].lower === 'kind' || tokens[k - 1].lower === 'sort')) {
+        multiplier *= 0.68;
+        continue;
+      }
+    }
+
+    // Intensifiers and diminishers within 2 words (or 3 if separated by "a"/"of")
+    if (targetIndex - k <= 2) {
+      if (INTENSIFIERS[rawWord] !== undefined) {
+        multiplier *= INTENSIFIERS[rawWord];
+        if (tokens[k].isElongated) multiplier *= 1.12;
+        continue;
+      }
+      if (INTENSIFIERS[collapsed] !== undefined) {
+        multiplier *= INTENSIFIERS[collapsed] * 1.1;
+        continue;
+      }
+      if (
+        DIMINISHERS[rawWord] !== undefined &&
+        rawWord !== 'kind' &&
+        rawWord !== 'sort' &&
+        rawWord !== 'little' &&
+        rawWord !== 'bit'
+      ) {
+        multiplier *= DIMINISHERS[rawWord];
+        continue;
+      }
+    }
+
+    // Negation words
+    if (NEGATION_WORDS.has(rawWord) && !nonNegatingIndices.has(k)) {
+      // Special check: "free" only negates as "free of/from <X>"
+      if (rawWord === 'free') {
+        const afterFree = tokens[k + 1]?.lower;
+        if (afterFree !== 'of' && afterFree !== 'from') continue;
+      }
+      // Special check: "barely" / "hardly" before an emotion word dampens/negates
+      negated = true;
+      if (hasTrailingAtAll || rawWord === 'never' || rawWord === 'without') {
+        strongNegation = true;
+      }
+      break;
+    }
+  }
+
+  return {
+    negated,
+    strongNegation: negated && (strongNegation || hasTrailingAtAll),
+    multiplier: clamp(multiplier, 0.42, 2.0),
+  };
+}
+
+const SARCASTIC_POSITIVE_WORDS = new Set([
+  'great', 'wonderful', 'fantastic', 'awesome', 'lovely', 'thrilled', 'glad', 'delighted', 'amazing',
+]);
+
+function analyzeClause(
+  segment: ClauseSegment,
+  clauseIndex: number,
+  sentenceIsSarcastic: boolean
+): ClauseAnalysis {
+  const scores = createZeroScores();
+  const suppressed = new Set<EmotionId>();
+  const evidence: EvidenceSpan[] = [];
+  let arousalDelta = 0;
+  let vadSumV = 0;
+  let vadSumA = 0;
+  let vadSumD = 0;
+  let vadWeight = 0;
+
+  const accumulateVad = (vad: VadVector, weight: number, negated: boolean) => {
+    if (weight <= 0) return;
+    const v = negated ? -vad.valence * 0.55 : vad.valence;
+    const d = negated ? 1 - vad.dominance : vad.dominance;
+    vadSumV += v * weight;
+    vadSumA += vad.arousal * weight;
+    vadSumD += d * weight;
+    vadWeight += weight;
+  };
+
+  const { tokens } = segment;
+  const consumed = new Set<number>();
+  const nonNegatingIndices = new Set<number>();
+  const hyperboleBoostIndices = new Map<number, number>();
+
+  // Step 1: Identify hyperbolic superlative patterns so "never" / "couldn't" intensify rather than negate
+  for (let i = 0; i < tokens.length; i += 1) {
+    const w0 = tokens[i].lower;
+    const w1 = tokens[i + 1]?.lower;
+    const w2 = tokens[i + 2]?.lower;
+    const w3 = tokens[i + 3]?.lower;
+
+    if (
+      w0 === 'never' &&
+      (w1 === 'felt' || w1 === 'been') &&
+      (w2 === 'so' || w2 === 'more' || w2 === 'this' || w2 === 'as')
+    ) {
+      nonNegatingIndices.add(i);
+      hyperboleBoostIndices.set(i + 2, 1.48);
+    }
+    if (
+      (w0 === "couldn't" || w0 === "can't" || w0 === 'cannot') &&
+      (w1 === 'be' || w1 === 'feel') &&
+      (w2 === 'more' || (w2 === 'any' && w3 === 'more'))
+    ) {
+      nonNegatingIndices.add(i);
+      hyperboleBoostIndices.set(w2 === 'any' ? i + 3 : i + 2, 1.48);
+    }
+    if (w0 === 'not' && w1 === 'only') {
+      nonNegatingIndices.add(i);
+    }
+  }
+
+  // Step 2: Longest-match multi-word idioms, embodied/sensory imagery, and ironic praise frames
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (consumed.has(i)) continue;
+    const bucket = IDIOM_INDEX.get(tokens[i].lower);
+    if (!bucket) continue;
+
+    for (const candidate of bucket) {
+      if (candidate.sarcasticOnly && !sentenceIsSarcastic) continue;
+      const len = candidate.words.length;
+      if (i + len > tokens.length) continue;
+
+      let matched = true;
+      for (let j = 0; j < len; j += 1) {
+        if (consumed.has(i + j) || tokens[i + j].lower !== candidate.words[j]) {
+          matched = false;
+          break;
+        }
+      }
+      if (!matched) continue;
+
+      for (let j = 0; j < len; j += 1) {
+        consumed.add(i + j);
+        // Prevent negators inside a consumed idiom (e.g. "can't" in "can't wait")
+        // from leaking out to negate later cues in the same clause.
+        nonNegatingIndices.add(i + j);
+      }
+
+      const mods = candidate.entry.selfContainedNegation
+        ? { negated: false, strongNegation: false, multiplier: 1.0 }
+        : inspectPrecedingModifiers(tokens, i, nonNegatingIndices, hyperboleBoostIndices);
+
+      const spanStart = tokens[i].start;
+      const spanEnd = tokens[i + len - 1].end;
+
+      if (candidate.entry.arousalDelta) {
+        arousalDelta += mods.negated
+          ? -candidate.entry.arousalDelta * 0.6
+          : candidate.entry.arousalDelta;
+      }
+
+      const cueVad = candidate.vad ?? weightsToVad(candidate.entry.weights);
+      const cueMass = Object.values(candidate.entry.weights).reduce((s, v) => s + (v ?? 0), 0);
+      accumulateVad(cueVad, cueMass * mods.multiplier, mods.negated);
+
+      applyCueWeights(
+        candidate.entry.weights,
+        mods,
+        scores,
+        suppressed,
+        evidence,
+        clauseIndex,
+        spanStart,
+        spanEnd
+      );
+      break;
+    }
+  }
+
+  // Step 3: Single-word, lemmatized literary, inflection, and stem matching
+  const clauseHasLaughter = tokens.some(
+    (t) => LAUGH_VERBS.has(t.lower) || t.lower === 'laughter'
+  );
+  const laughHurtWords = new Set(['hurt', 'hurts', 'hurting', 'ache', 'ached', 'aching', 'sore', 'cried', 'crying', 'tears']);
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (consumed.has(i)) continue;
+    const tok = tokens[i];
+    const w = tok.lower;
+
+    // Flip sarcastic praise words in friction-laden sarcastic sentences ("thrilled to sit in traffic")
+    if (sentenceIsSarcastic && SARCASTIC_POSITIVE_WORDS.has(w)) {
+      const sarcasticWeights: EmotionWeights = { frustration: 1.2 };
+      accumulateVad(EMOTION_VAD.frustration, 1.2, false);
+      applyCueWeights(
+        sarcasticWeights,
+        { negated: false, strongNegation: false, multiplier: 1.0 },
+        scores,
+        suppressed,
+        evidence,
+        clauseIndex,
+        tok.start,
+        tok.end
+      );
+      continue;
+    }
+
+    // General laughter-exertion guard (e.g. "laughed until my jaw hurt", "laughed till tears ran")
+    if (clauseHasLaughter && laughHurtWords.has(w)) {
+      const lookback = tokens.slice(Math.max(0, i - 5), i).map((t) => t.lower);
+      if (
+        lookback.some((lw) => LAUGH_VERBS.has(lw) || lw === 'until' || lw === 'till' || lw === 'hard')
+      ) {
+        accumulateVad(EMOTION_VAD.joy, 0.75, false);
+        applyCueWeights(
+          { joy: 0.75 },
+          { negated: false, strongNegation: false, multiplier: 1.0 },
+          scores,
+          suppressed,
+          evidence,
+          clauseIndex,
+          tok.start,
+          tok.end
+        );
+        continue;
+      }
+    }
+
+    // Skip "kind" / "sort" when part of "kind of" / "sort of" diminisher
+    if ((w === 'kind' || w === 'sort') && tokens[i + 1]?.lower === 'of') {
+      continue;
+    }
+    // Skip "still" when acting as temporal adverb rather than stillness ("still waiting", "still trying")
+    if (w === 'still' && i < tokens.length - 1) {
+      const prev = tokens[i - 1]?.lower;
+      if (prev !== 'stood' && prev !== 'sat' && prev !== 'felt' && prev !== 'was' && prev !== 'so' && prev !== 'completely') {
+        continue;
+      }
+    }
+    // Skip "well" unless paired in idioms (already matched above)
+    if (w === 'well' || NEGATION_WORDS.has(w) || INTENSIFIERS[w] !== undefined) {
+      continue;
+    }
+
+    const weights = lookupWordWeights(w);
+    if (!weights) continue;
+
+    const mods = inspectPrecedingModifiers(tokens, i, nonNegatingIndices, hyperboleBoostIndices);
+    let styleMult = 1.0;
+    if (tok.isAllCaps) {
+      styleMult *= 1.3;
+      arousalDelta += 0.06;
+    }
+    if (tok.isElongated) {
+      styleMult *= 1.18;
+      arousalDelta += 0.04;
+    }
+
+    const finalMult = clamp(mods.multiplier * styleMult, 0.4, 2.2);
+    const cueMass = Object.values(weights).reduce((s, v) => s + (v ?? 0), 0);
+    accumulateVad(weightsToVad(weights), cueMass * finalMult, mods.negated);
+
+    applyCueWeights(
+      weights,
+      {
+        negated: mods.negated,
+        strongNegation: mods.strongNegation,
+        multiplier: finalMult,
+      },
+      scores,
+      suppressed,
+      evidence,
+      clauseIndex,
+      tok.start,
+      tok.end
+    );
+  }
+
+  // Step 4: Clause-level LIWC & Scherer appraisal shifts to 3D VAD
+  const clauseProfile = extractPsycholinguisticProfile(tokens.map((t) => t.lower));
+  const baseVad: VadVector =
+    vadWeight > 0
+      ? {
+          valence: clamp(vadSumV / vadWeight + clauseProfile.appraisalValenceHint, -1, 1),
+          arousal: clamp(vadSumA / vadWeight + clauseProfile.appraisalArousalShift, 0, 1),
+          dominance: clamp(vadSumD / vadWeight + clauseProfile.appraisalDominanceShift, 0, 1),
+        }
+      : { valence: 0, arousal: 0.25, dominance: 0.5 };
+
+  // Ensure suppressed (negated) emotions inside this clause stay cleanly at 0
+  for (const emotion of suppressed) {
+    scores[emotion] = 0;
+  }
+
+  // Contrastive & concessive clause weights
+  let weightMultiplier = 1.0;
+  if (segment.startsWithContrastive) {
+    weightMultiplier *= 1.3;
+  }
+  if (segment.followsConcessive) {
+    weightMultiplier *= 1.25;
+  }
+
+  return {
+    segment,
+    scores,
+    suppressed,
+    arousalDelta: arousalDelta + clauseProfile.appraisalArousalShift,
+    vad: baseVad,
+    vadWeight,
+    evidence,
+    weightMultiplier,
+  };
+}
+
+function applyCueWeights(
+  weights: EmotionWeights,
+  mods: { negated: boolean; strongNegation: boolean; multiplier: number },
+  scores: Record<EmotionId, number>,
+  suppressed: Set<EmotionId>,
+  evidence: EvidenceSpan[],
+  clauseIndex: number,
+  matchStart: number,
+  matchEnd: number
+): void {
+  const entries = Object.entries(weights) as Array<[EmotionId, number]>;
+  if (entries.length === 0) return;
+
+  if (mods.negated) {
+    const redirectFactor = mods.strongNegation ? 0.55 : 0.42;
+    for (const [emotion, baseWeight] of entries) {
+      if (baseWeight >= 0.45) {
+        suppressed.add(emotion);
+      }
+      scores[emotion] = Math.max(0, scores[emotion] - baseWeight * 1.2);
+      const redirects = NEGATION_REDIRECT[emotion];
+      for (const [targetEmotion, targetWeight] of Object.entries(redirects) as Array<[EmotionId, number]>) {
+        if (suppressed.has(targetEmotion)) continue;
+        const contribution = baseWeight * targetWeight * redirectFactor * Math.min(mods.multiplier, 1.35);
+        scores[targetEmotion] += contribution;
+        if (contribution >= 0.18) {
+          evidence.push({
+            emotion: targetEmotion,
+            score: contribution,
+            clauseIndex,
+            matchStart,
+            matchEnd,
+            fromNegation: true,
+          });
+        }
+      }
+    }
+    return;
+  }
+
+  for (const [emotion, baseWeight] of entries) {
+    if (suppressed.has(emotion)) continue;
+    const contribution = baseWeight * mods.multiplier;
+    scores[emotion] += contribution;
+    if (baseWeight >= 0.35) {
+      evidence.push({
+        emotion,
+        score: contribution,
+        clauseIndex,
+        matchStart,
+        matchEnd,
+        fromNegation: false,
+      });
+    }
+  }
+}
+
+function dominantEmotionOfScores(scores: Record<EmotionId, number>): { id: EmotionId; value: number } | null {
+  let bestId: EmotionId | null = null;
+  let bestVal = 0;
+  for (const id of EMOTION_IDS) {
+    if (scores[id] > bestVal) {
+      bestVal = scores[id];
+      bestId = id;
+    }
+  }
+  if (!bestId || bestVal < 0.16) return null;
+  return { id: bestId, value: bestVal };
+}
+
+function computeStylisticCues(
+  text: string,
+  sentences: Array<{ text: string; start: number; end: number }>,
+  wordCount: number
+): { arousalShift: number; excitementHint: number; anxietyHint: number; pensiveHint: number } {
+  const exclamations = (text.match(/!/g) ?? []).length;
+  const ellipses = (text.match(/\.{3,}|\u2026/g) ?? []).length;
+  const questions = (text.match(/\?/g) ?? []).length;
+
+  let arousalShift = 0;
+  arousalShift += Math.min(exclamations * 0.085, 0.24);
+  arousalShift -= Math.min(ellipses * 0.065, 0.16);
+  if (questions >= 2) {
+    arousalShift += Math.min((questions - 1) * 0.04, 0.1);
+  }
+
+  // Sentence rhythm pacing
+  if (sentences.length >= 3 && wordCount > 0) {
+    const avgWords = wordCount / sentences.length;
+    if (avgWords <= 6.5) {
+      arousalShift += 0.05;
+    } else if (avgWords >= 19) {
+      arousalShift -= 0.045;
+    }
+  }
+
+  return {
+    arousalShift,
+    excitementHint: exclamations >= 2 ? Math.min(exclamations * 0.12, 0.3) : 0,
+    anxietyHint: questions >= 2 ? Math.min(questions * 0.1, 0.22) : 0,
+    pensiveHint: ellipses >= 1 ? Math.min(ellipses * 0.08, 0.18) : 0,
+  };
+}
+
+function detectThemes(tokens: Token[]): ContextTheme[] {
+  const counts: Partial<Record<ContextTheme, number>> = {};
+  const wordSet = new Set(tokens.map((t) => t.lower));
+
+  for (const [theme, keywords] of Object.entries(CONTEXT_THEME_WORDS) as Array<[ContextTheme, readonly string[]]>) {
+    let hits = 0;
+    for (const kw of keywords) {
+      if (wordSet.has(kw)) hits += 1;
+    }
+    if (hits > 0) {
+      counts[theme] = hits;
+    }
+  }
+
+  return (Object.entries(counts) as Array<[ContextTheme, number]>)
+    .sort((a, b) => b[1] - a[1])
+    .map(([theme]) => theme);
+}
+
+const LEADING_SKIP_WORDS = new Set([
+  'and', 'but', 'though', 'although', 'yet', 'so', 'then', 'while', 'however', 'just', 'or', 'because', 'as',
+]);
+
+const DANGLE_START_WORDS = new Set([
+  'of', 'in', 'at', 'to', 'for', 'from', 'with', 'by', 'on', 'into', 'onto', 'about', 'over',
+  'under', 'through', 'until', 'before', 'after', 'since', 'during', 'without', 'between', 'among',
+  'up', 'down', 'out', 'off', 'away', 'back', 'alongside',
+  'than', 'that', 'which', 'who', 'whom', 'whose', 'me', 'him', 'her', 'them', 'us',
+  'and', 'or', 'but', 'nor', 'yet', 'so', 'though', 'although', 'while', 'however', 'because', 'as', 'just', 'only', 'then',
+]);
+
+const PULLBACK_DETERMINERS = new Set([
+  'my', 'our', 'your', 'his', 'her', 'their', 'the', 'a', 'an', 'this', 'that', 'these', 'those',
+  'part', 'some', 'one', 'every', 'i', 'we',
+]);
+
+const DANGLE_END_WORDS = new Set([
+  'a', 'an', 'the', 'and', 'or', 'but', 'so', 'yet', 'for', 'of', 'to', 'in', 'on', 'at', 'by',
+  'from', 'with', 'about', 'into', 'onto', 'over', 'under', 'through', 'around', 'between',
+  'before', 'after', 'until', 'since', 'during', 'without', 'because', 'although', 'though',
+  'while', 'where', 'when', 'if', 'unless', 'whether', 'as', 'that', 'this', 'these', 'those',
+  'my', 'your', 'our', 'their', 'his', 'her', 'its', 'who', 'which', 'whom',
+  'is', 'are', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had',
+  'will', 'would', 'could', 'should', 'can', 'may', 'might', 'must', 'shall',
+  'bring', 'make', 'get', 'take', 'give', 'keep', 'feel', 'felt',
+  'very', 'really', 'too', 'quite', 'rather', 'just', 'only', 'even', 'still',
+  'not', 'no', 'never', 'almost', 'nearly', 'how', 'fast', 'much', 'many',
+  'some', 'any', 'every', 'all', 'both', 'each', 'big', 'small', 'crowded', 'old', 'new', 'next', 'last', 'first',
+]);
+
+interface ClauseCandidate {
+  clauseIndex: number;
+  total: number;
+  spans: EvidenceSpan[];
+  hasDirect: boolean;
+}
+
+/**
+ * Slice a grammatically natural verbatim quote for `emotion` from a chosen clause.
+ */
+function sliceQuoteFromClause(
+  originalText: string,
+  clauseAnalysis: ClauseAnalysis,
+  spans: EvidenceSpan[],
+  preferCompact: boolean
+): string | undefined {
+  const { tokens } = clauseAnalysis.segment;
+  if (tokens.length === 0) return undefined;
+
+  let startTokenIdx = 0;
+  if (
+    tokens.length >= 3 &&
+    LEADING_SKIP_WORDS.has(tokens[0].lower) &&
+    !spans.some((s) => s.matchStart === tokens[0].start)
+  ) {
+    startTokenIdx = 1;
+  }
+
+  let winStart = startTokenIdx;
+  let winEnd = tokens.length - 1;
+
+  const fullClauseChars = tokens[winEnd].end - tokens[winStart].start;
+  const shouldNarrow = fullClauseChars > 86 || (preferCompact && fullClauseChars > 40);
+
+  if (shouldNarrow) {
+    const directSpans = spans.filter((s) => !s.fromNegation);
+    const activeSpans = directSpans.length > 0 ? directSpans : spans;
+    const sortedByPos = [...activeSpans].sort((a, b) => a.matchStart - b.matchStart);
+    const strongest = [...activeSpans].sort((a, b) => b.score - a.score)[0];
+
+    const firstStart = sortedByPos[0].matchStart;
+    const lastEnd = sortedByPos[sortedByPos.length - 1].matchEnd;
+    const combinedFits = !preferCompact && lastEnd - firstStart <= 68;
+
+    const anchorStart = combinedFits ? firstStart : strongest.matchStart;
+    const anchorEnd = combinedFits ? lastEnd : strongest.matchEnd;
+
+    let matchStartIdx = tokens.findIndex((t) => t.start >= anchorStart);
+    if (matchStartIdx < 0) matchStartIdx = 0;
+    let matchEndIdx = tokens.findIndex((t) => t.end >= anchorEnd);
+    if (matchEndIdx < matchStartIdx) matchEndIdx = matchStartIdx;
+
+    const pad = preferCompact ? 1 : 2;
+    winStart = Math.max(startTokenIdx, matchStartIdx - pad);
+    winEnd = Math.min(tokens.length - 1, matchEndIdx + pad);
+
+    // Pull in a preceding possessive/determiner/subject (e.g. "my chest", "a huge weight", "part of me")
+    if (winStart > startTokenIdx && PULLBACK_DETERMINERS.has(tokens[winStart - 1].lower)) {
+      const twoBack = winStart >= 2 ? tokens[winStart - 2].lower : '';
+      if (twoBack !== 'at' && twoBack !== 'in' && twoBack !== 'on' && twoBack !== 'by') {
+        winStart -= 1;
+      }
+    }
+    if (
+      winStart > startTokenIdx &&
+      tokens[winStart].lower === 'of' &&
+      PULLBACK_DETERMINERS.has(tokens[winStart - 1].lower)
+    ) {
+      winStart -= 1;
+    }
+
+    // If very close to clause boundaries and NOT compacting a shared clause, snap cleanly to clause edges
+    if (!preferCompact && winStart - startTokenIdx <= 2 && tokens[winEnd].end - tokens[startTokenIdx].start <= 76) {
+      winStart = startTokenIdx;
+    }
+    if (!preferCompact && tokens.length - 1 - winEnd <= 2 && tokens[tokens.length - 1].end - tokens[winStart].start <= 82) {
+      winEnd = tokens.length - 1;
+    }
+
+    // Trim down if still over 82 chars while preserving anchor span
+    while (tokens[winEnd].end - tokens[winStart].start > 82) {
+      if (winEnd > matchEndIdx) {
+        winEnd -= 1;
+      } else if (winStart < matchStartIdx) {
+        winStart += 1;
+      } else {
+        break;
+      }
+    }
+
+    // Never begin on an orphaned prepositional noun like "end" or "the porch" from "on the porch"
+    if (
+      winStart < matchStartIdx &&
+      winStart > 0 &&
+      (tokens[winStart].lower === 'end' || tokens[winStart].lower === 'way' || tokens[winStart].lower === 'time') &&
+      (tokens[winStart - 1].lower === 'the' || tokens[winStart - 1].lower === 'this' || tokens[winStart - 1].lower === 'that')
+    ) {
+      winStart += 1;
+    }
+    if (
+      winStart < matchStartIdx &&
+      winStart >= 2 &&
+      tokens[winStart - 1].lower === 'the' &&
+      (tokens[winStart - 2].lower === 'on' || tokens[winStart - 2].lower === 'in' || tokens[winStart - 2].lower === 'at')
+    ) {
+      winStart = Math.min(matchStartIdx, winStart + 1);
+    }
+
+    // Advance past any dangling opening fragments (e.g. "of", "in", "at", "before", "because")
+    while (winStart < matchStartIdx && DANGLE_START_WORDS.has(tokens[winStart].lower)) {
+      // Allow "part of me" if we can pull back "part"
+      if (
+        tokens[winStart].lower === 'of' &&
+        winStart > startTokenIdx &&
+        PULLBACK_DETERMINERS.has(tokens[winStart - 1].lower)
+      ) {
+        winStart -= 1;
+        break;
+      }
+      winStart += 1;
+    }
+
+    // Re-check possessive/determiner right before winStart after advancing
+    if (
+      winStart > startTokenIdx &&
+      !DANGLE_START_WORDS.has(tokens[winStart].lower) &&
+      (tokens[winStart - 1].lower === 'my' ||
+        tokens[winStart - 1].lower === 'our' ||
+        tokens[winStart - 1].lower === 'a' ||
+        tokens[winStart - 1].lower === 'an' ||
+        tokens[winStart - 1].lower === 'the') &&
+      tokens[winEnd].end - tokens[winStart - 1].start <= 82
+    ) {
+      // Only pull back "a"/"the"/"my" if it wasn't part of a severed prepositional phrase like "at the"
+      const twoBack = winStart >= 2 ? tokens[winStart - 2].lower : '';
+      if (twoBack !== 'at' && twoBack !== 'in' && twoBack !== 'on' && twoBack !== 'by') {
+        winStart -= 1;
+      }
+    }
+
+    // Step backward from any dangling trailing words (e.g. "before", "will", "bring", "from")
+    while (winEnd > matchEndIdx && DANGLE_END_WORDS.has(tokens[winEnd].lower)) {
+      winEnd -= 1;
+    }
+  }
+
+  const sliceStart = tokens[winStart].start;
+  const sliceEnd = tokens[winEnd].end;
+
+  let quote = originalText.slice(sliceStart, sliceEnd).trim();
+  quote = quote
+    .replace(/^["'\u201C\u201D\u2018\u2019,;:]+/, '')
+    .replace(/["'\u201C\u201D\u2018\u2019,;:]+$/, '')
+    .trim();
+
+  if (quote.length < 3 || !originalText.includes(quote)) {
+    return undefined;
+  }
+  return quote;
+}
+
+/**
+ * Assign distinct, natural verbatim quotes across the top 1..4 emotions using
+ * most-constrained-first clause matching so no emotion steals another's only strong clause.
+ */
+function assignQuotesForEmotions(
+  originalText: string,
+  selectedIds: EmotionId[],
+  clauseAnalyses: ClauseAnalysis[]
+): Map<EmotionId, { quote: string; clauseIndex: number }> {
+  const candidatesByEmotion = new Map<EmotionId, ClauseCandidate[]>();
+
+  for (const emotion of selectedIds) {
+    const byClause = new Map<number, ClauseCandidate>();
+    for (const ca of clauseAnalyses) {
+      for (const ev of ca.evidence) {
+        if (ev.emotion !== emotion) continue;
+        const entry = byClause.get(ev.clauseIndex) ?? {
+          clauseIndex: ev.clauseIndex,
+          total: 0,
+          spans: [],
+          hasDirect: false,
+        };
+        entry.total += ev.score;
+        entry.spans.push(ev);
+        if (!ev.fromNegation) entry.hasDirect = true;
+        byClause.set(ev.clauseIndex, entry);
+      }
+    }
+    const list = Array.from(byClause.values()).sort((a, b) => {
+      if (a.hasDirect !== b.hasDirect) return a.hasDirect ? -1 : 1;
+      return b.total - a.total;
+    });
+    candidatesByEmotion.set(emotion, list);
+  }
+
+  // Sort emotions by fewest strong candidate clauses first (most-constrained-first),
+  // breaking ties by original emotion ranking.
+  const order = [...selectedIds].sort((a, b) => {
+    const aList = candidatesByEmotion.get(a) ?? [];
+    const bList = candidatesByEmotion.get(b) ?? [];
+    const aMax = aList[0]?.total ?? 0;
+    const bMax = bList[0]?.total ?? 0;
+    const aStrong = aList.filter((c) => c.total >= Math.max(0.45, aMax * 0.38)).length;
+    const bStrong = bList.filter((c) => c.total >= Math.max(0.45, bMax * 0.38)).length;
+    if (aStrong !== bStrong) return aStrong - bStrong;
+    return selectedIds.indexOf(a) - selectedIds.indexOf(b);
+  });
+
+  const assigned = new Map<EmotionId, { quote: string; clauseIndex: number }>();
+  const usedClauses = new Set<number>();
+  const usedQuotes = new Set<string>();
+
+  for (const emotion of order) {
+    const list = candidatesByEmotion.get(emotion) ?? [];
+    if (list.length === 0) continue;
+
+    const maxTotal = list[0].total;
+    const substantialThreshold = Math.max(0.4, maxTotal * 0.36);
+
+    // Prefer unused substantial clause -> any unused direct clause -> best clause (compact if shared)
+    const ranked = [
+      ...list.filter((c) => !usedClauses.has(c.clauseIndex) && c.total >= substantialThreshold),
+      ...list.filter((c) => !usedClauses.has(c.clauseIndex) && c.total < substantialThreshold && c.hasDirect && c.total >= 0.35),
+      ...list.filter((c) => usedClauses.has(c.clauseIndex)),
+    ];
+
+    for (const candidate of ranked) {
+      const isSharedClause = usedClauses.has(candidate.clauseIndex);
+      const quote = sliceQuoteFromClause(
+        originalText,
+        clauseAnalyses[candidate.clauseIndex],
+        candidate.spans,
+        isSharedClause
+      );
+      if (!quote) continue;
+      if (usedQuotes.has(quote.toLowerCase())) {
+        const compactQuote = sliceQuoteFromClause(
+          originalText,
+          clauseAnalyses[candidate.clauseIndex],
+          candidate.spans,
+          true
+        );
+        if (compactQuote && !usedQuotes.has(compactQuote.toLowerCase())) {
+          assigned.set(emotion, { quote: compactQuote, clauseIndex: candidate.clauseIndex });
+          usedClauses.add(candidate.clauseIndex);
+          usedQuotes.add(compactQuote.toLowerCase());
+          break;
+        }
+        continue;
+      }
+      assigned.set(emotion, { quote, clauseIndex: candidate.clauseIndex });
+      usedClauses.add(candidate.clauseIndex);
+      usedQuotes.add(quote.toLowerCase());
+      break;
+    }
+
+    // Fallback if every candidate produced an already-used identical quote
+    if (!assigned.has(emotion)) {
+      const fallback = list[0];
+      const quote = sliceQuoteFromClause(
+        originalText,
+        clauseAnalyses[fallback.clauseIndex],
+        fallback.spans,
+        true
+      );
+      if (quote && !usedQuotes.has(quote.toLowerCase())) {
+        assigned.set(emotion, { quote, clauseIndex: fallback.clauseIndex });
+        usedQuotes.add(quote.toLowerCase());
+      }
+    }
+  }
+
+  return assigned;
+}
+
+function chooseEmotionCopy(
+  emotion: EmotionId,
+  intensity: number,
+  allTokens: Token[],
+  clauseAnalyses: ClauseAnalysis[],
+  overallThemes: ContextTheme[],
+  hasPriorAnxietyRelief: boolean,
+  usedHeadlines: Set<string>,
+  primaryClauseIndex?: number
+): { headline: string; explanation: string } {
+  const bank = EMOTION_COPY_BANK[emotion];
+  const wordSet = new Set(allTokens.map((t) => t.lower));
+
+  // Prefer the theme of the specific clause assigned to this emotion first,
+  // then other clauses carrying this emotion, then overall entry themes.
+  const quoteClauseThemes =
+    primaryClauseIndex !== undefined && clauseAnalyses[primaryClauseIndex]
+      ? detectThemes(clauseAnalyses[primaryClauseIndex].segment.tokens)
+      : [];
+  const relevantTokens: Token[] = [];
+  for (const ca of clauseAnalyses) {
+    if (ca.scores[emotion] >= 0.25) {
+      relevantTokens.push(...ca.segment.tokens);
+    }
+  }
+  const localThemes = detectThemes(relevantTokens);
+  const candidateThemes = [...quoteClauseThemes, ...localThemes, ...overallThemes];
+
+  // Special nuanced cases matching rich human journal voice
+  if (emotion === 'calm' && hasPriorAnxietyRelief) {
+    const headline = 'Hard-won relief';
+    if (!usedHeadlines.has(headline)) {
+      usedHeadlines.add(headline);
+      return {
+        headline,
+        explanation:
+          'After carrying real tension earlier, your words exhale into steadier ground and genuine ease.',
+      };
+    }
+  }
+
+  if (emotion === 'anxiety' && candidateThemes.includes('performance')) {
+    let headline = 'Pre-moment jitters';
+    if (wordSet.has('demo')) headline = 'Pre-demo jitters';
+    else if (wordSet.has('presentation') || wordSet.has('pitch') || wordSet.has('talk') || wordSet.has('slides')) {
+      headline = 'Pre-talk jitters';
+    } else if (wordSet.has('interview')) {
+      headline = 'Pre-interview jitters';
+    }
+    if (!usedHeadlines.has(headline)) {
+      usedHeadlines.add(headline);
+      return {
+        headline,
+        explanation:
+          'There is a flutter of nerves under the surface, the very human kind that comes when something matters to you.',
+      };
+    }
+  }
+
+  if (emotion === 'calm' && (wordSet.has('prepped') || wordSet.has('prepared') || wordSet.has('rehearsed'))) {
+    const headline = 'Earned preparedness';
+    if (!usedHeadlines.has(headline)) {
+      usedHeadlines.add(headline);
+      return {
+        headline,
+        explanation:
+          'You put in real care and groundwork, and that steady preparation shows in how grounded you sound.',
+      };
+    }
+  }
+
+  if (emotion === 'melancholy' && (wordSet.has('rain') || wordSet.has('drizzle') || wordSet.has('rainy'))) {
+    const headline = 'Rainy quietness';
+    if (!usedHeadlines.has(headline)) {
+      usedHeadlines.add(headline);
+      return {
+        headline,
+        explanation:
+          'A soft, overcast blue hangs gently over the afternoon, inviting stillness rather than forcing cheer.',
+      };
+    }
+  }
+
+  for (const theme of candidateThemes) {
+    const themed = bank.themes[theme];
+    if (themed && !usedHeadlines.has(themed.headline)) {
+      usedHeadlines.add(themed.headline);
+      return { ...themed };
+    }
+  }
+
+  const chosen = intensity >= 0.56 ? bank.strong : bank.mild;
+  if (!usedHeadlines.has(chosen.headline)) {
+    usedHeadlines.add(chosen.headline);
+    return { ...chosen };
+  }
+
+  const alternate = intensity >= 0.56 ? bank.mild : bank.strong;
+  usedHeadlines.add(alternate.headline);
+  return { ...alternate };
+}
+
+function sanitizeNoDashes(text: string): string {
+  return text
+    .replace(/\s*[\u2014\u2013]\s*/g, ', ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function generateTitle(
+  emotions: EmotionScore[],
+  arc: ArcPoint[],
+  themes: ContextTheme[],
+  hasPriorAnxietyRelief: boolean,
+  seed: number,
+  isNeutral: boolean
+): string {
+  if (isNeutral) {
+    return NEUTRAL_TITLES[seed % NEUTRAL_TITLES.length];
+  }
+
+  const primary = emotions[0].id;
+  const secondary = emotions[1];
+  const ids = new Set(emotions.map((e) => e.id));
+
+  // Context-aware spotlight for anticipatory showtime / demo excitement + jitters
+  if (
+    !hasPriorAnxietyRelief &&
+    themes.includes('performance') &&
+    ids.has('anxiety') &&
+    ids.has('excitement')
+  ) {
+    const options = ['Nerves Before Showtime', 'Bright Spark Before Showtime', 'Steady Breath Before Showtime'];
+    return options[seed % options.length];
+  }
+
+  // Arc shift between distinct start and end emotions
+  const startEmotion = arc[0]?.emotion;
+  const endEmotion = arc[arc.length - 1]?.emotion;
+  if (arc.length >= 2 && startEmotion && endEmotion && startEmotion !== endEmotion) {
+    const key = [startEmotion, endEmotion].sort().join('+');
+    const pairPool = PAIR_TITLES[key];
+    if (pairPool && pairPool.length > 0) {
+      return sanitizeNoDashes(pairPool[seed % pairPool.length]);
+    }
+  }
+
+  // Meaningful multi-emotion blend
+  if (secondary && secondary.weight >= 0.22) {
+    const key = [primary, secondary.id].sort().join('+');
+    const pairPool = PAIR_TITLES[key];
+    if (pairPool && pairPool.length > 0) {
+      return sanitizeNoDashes(pairPool[seed % pairPool.length]);
+    }
+    const adjList = TITLE_ADJECTIVES[primary];
+    const nounList = TITLE_NOUNS[secondary.id];
+    const adj = adjList[seed % adjList.length];
+    const noun = nounList[(seed >>> 3) % nounList.length];
+    return sanitizeNoDashes(`${adj} ${noun}`);
+  }
+
+  const singlePool = SINGLE_TITLES[primary];
+  return sanitizeNoDashes(singlePool[seed % singlePool.length]);
+}
+
+function generateReflection(
+  emotions: EmotionScore[],
+  arc: ArcPoint[],
+  themes: ContextTheme[],
+  hasPriorAnxietyRelief: boolean,
+  seed: number,
+  isNeutral: boolean
+): string {
+  if (isNeutral) {
+    return NEUTRAL_REFLECTIONS[seed % NEUTRAL_REFLECTIONS.length];
+  }
+
+  const primary = emotions[0].id;
+  const secondary = emotions[1];
+  const ids = new Set(emotions.map((e) => e.id));
+
+  // Anticipatory performance excitement + nerves + steadiness synthesis
+  if (
+    !hasPriorAnxietyRelief &&
+    themes.includes('performance') &&
+    ids.has('anxiety') &&
+    ids.has('excitement')
+  ) {
+    return sanitizeNoDashes(
+      'You stand at the edge of something big, nerves humming alongside anticipation, while your preparation holds steady beneath your feet.'
+    );
+  }
+
+  // Distinct emotional arc shift from opening to closing
+  if (arc.length >= 2) {
+    const first = arc[0];
+    const last = arc[arc.length - 1];
+    const valenceShift = last.valence - first.valence;
+    if (first.emotion !== last.emotion && Math.abs(valenceShift) >= 0.45) {
+      const openPhrase = EMOTION_PROFILES[first.emotion].openingPhrase;
+      const closePhrase = EMOTION_PROFILES[last.emotion].closingPhrase;
+      if (valenceShift > 0) {
+        return sanitizeNoDashes(
+          `It sounds like your day began carrying ${openPhrase}, before softening into ${closePhrase}.`
+        );
+      }
+      return sanitizeNoDashes(
+        `What began with ${openPhrase} seemed to grow heavier along the way, leaving behind ${closePhrase}.`
+      );
+    }
+  }
+
+  // Multi-emotion blend reflection
+  if (secondary && secondary.weight >= 0.24) {
+    const key = [primary, secondary.id].sort().join('+');
+    if (PAIR_REFLECTIONS[key]) {
+      return sanitizeNoDashes(PAIR_REFLECTIONS[key]);
+    }
+    const p1 = EMOTION_PROFILES[primary].nounPhrase;
+    const p2 = EMOTION_PROFILES[secondary.id].nounPhrase;
+    return sanitizeNoDashes(
+      `Your words weave together ${p1} and ${p2}, capturing the real layered texture of how today actually felt.`
+    );
+  }
+
+  const pool = SINGLE_REFLECTIONS[primary];
+  return sanitizeNoDashes(pool[seed % pool.length]);
+}
+
+function buildArc(clauseAnalyses: ClauseAnalysis[], fallbackPrimary: EmotionId, baseArousalShift: number): ArcPoint[] {
+  if (clauseAnalyses.length === 0) {
+    const profile = EMOTION_PROFILES[fallbackPrimary];
+    return [
+      {
+        position: 0.5,
+        emotion: fallbackPrimary,
+        valence: roundTo(clamp(profile.valence * 0.25, -1, 1)),
+        arousal: roundTo(clamp(profile.arousal, 0, 1)),
+      },
+    ];
+  }
+
+  // Group into at most 8 segments: use clause-level when <= 8, otherwise group by sentence
+  let grouped: Array<{ scores: Record<EmotionId, number>; arousalDelta: number }> = [];
+  if (clauseAnalyses.length <= 8) {
+    grouped = clauseAnalyses.map((c) => ({ scores: c.scores, arousalDelta: c.arousalDelta }));
+  } else {
+    const bySentence = new Map<number, { scores: Record<EmotionId, number>; arousalDelta: number }>();
+    for (const c of clauseAnalyses) {
+      const bucket = bySentence.get(c.segment.sentenceIndex) ?? {
+        scores: createZeroScores(),
+        arousalDelta: 0,
+      };
+      for (const id of EMOTION_IDS) {
+        bucket.scores[id] += c.scores[id] * c.weightMultiplier;
+      }
+      bucket.arousalDelta += c.arousalDelta;
+      bySentence.set(c.segment.sentenceIndex, bucket);
+    }
+    grouped = Array.from(bySentence.values()).slice(0, 8);
+  }
+
+  const rawPoints: Array<{ emotion: EmotionId | null; valence: number; arousal: number; hasSignal: boolean }> =
+    grouped.map((g) => {
+    const dom = dominantEmotionOfScores(g.scores);
+    if (!dom || dom.value < 0.42) {
+      return { emotion: null, valence: 0, arousal: 0.25, hasSignal: false };
+    }
+      let sum = 0;
+      let valSum = 0;
+      let aroSum = 0;
+      for (const id of EMOTION_IDS) {
+        const s = g.scores[id];
+        if (s > 0) {
+          sum += s;
+          valSum += EMOTION_PROFILES[id].valence * s;
+          aroSum += EMOTION_PROFILES[id].arousal * s;
+        }
+      }
+      const val = sum > 0 ? valSum / sum : EMOTION_PROFILES[dom.id].valence;
+      const aro = sum > 0 ? aroSum / sum : EMOTION_PROFILES[dom.id].arousal;
+      return {
+        emotion: dom.id,
+        valence: clamp(val, -1, 1),
+        arousal: clamp(aro + g.arousalDelta + baseArousalShift * 0.4, 0, 1),
+        hasSignal: true,
+      };
+    });
+
+  // Fill neutral segments smoothly from nearest signaled neighbor
+  for (let i = 0; i < rawPoints.length; i += 1) {
+    if (rawPoints[i].hasSignal) continue;
+    let nearest: (typeof rawPoints)[number] | null = null;
+    for (let dist = 1; dist < rawPoints.length; dist += 1) {
+      if (i - dist >= 0 && rawPoints[i - dist].hasSignal) {
+        nearest = rawPoints[i - dist];
+        break;
+      }
+      if (i + dist < rawPoints.length && rawPoints[i + dist].hasSignal) {
+        nearest = rawPoints[i + dist];
+        break;
+      }
+    }
+    if (nearest && nearest.emotion) {
+      rawPoints[i] = {
+        emotion: nearest.emotion,
+        valence: nearest.valence * 0.7,
+        arousal: clamp(nearest.arousal * 0.8, 0.1, 0.9),
+        hasSignal: false,
+      };
+    } else {
+      const p = EMOTION_PROFILES[fallbackPrimary];
+      rawPoints[i] = {
+        emotion: fallbackPrimary,
+        valence: p.valence * 0.35,
+        arousal: p.arousal,
+        hasSignal: false,
+      };
+    }
+  }
+
+  return rawPoints.map((pt, idx) => ({
+    position: rawPoints.length === 1 ? 0.5 : roundTo(idx / (rawPoints.length - 1), 4),
+    emotion: pt.emotion ?? fallbackPrimary,
+    valence: roundTo(clamp(pt.valence, -1, 1), 4),
+    arousal: roundTo(clamp(pt.arousal, 0, 1), 4),
+  }));
+}
+
+export function analyzeJournal(text: string): EmotionAnalysis {
+  const safeText = typeof text === 'string' ? text : '';
+  const trimmed = safeText.trim();
+  const seed = computeSeed(safeText);
+  const wordMatches = trimmed ? trimmed.match(/[A-Za-z0-9]+(?:['\u2019-][A-Za-z0-9]+)*/g) : null;
+  const wordCount = wordMatches ? wordMatches.length : 0;
+
+  if (!trimmed || wordCount === 0) {
+    const title = generateTitle([], [], [], false, seed, true);
+    const reflection = generateReflection([], [], [], false, seed, true);
+    return {
+      primary: 'calm',
+      emotions: [
+        {
+          id: 'calm',
+          label: EMOTION_LABELS.calm,
+          weight: 1,
+          intensity: 0.18,
+          headline: 'Quiet stillness',
+          explanation: 'The page rests quietly in pale light, waiting for whatever moment you feel ready to share.',
+        },
+      ],
+      valence: 0.12,
+      arousal: 0.16,
+      complexity: 0,
+      arc: [{ position: 0.5, emotion: 'calm', valence: 0.12, arousal: 0.16 }],
+      title,
+      reflection,
+      seed,
+      wordCount: 0,
+    };
+  }
+
+  const normText = normalizeQuotesKeepOffsets(safeText);
+  const { sentences, clauses } = segmentText(safeText, normText);
+
+  // Pre-evaluate sentence-level pragmatic sarcasm context (VADER / ironic praise + friction)
+  const sentenceSarcasmFlags = sentences.map((s) =>
+    hasSarcasticFrictionContext(tokenizeSlice(safeText, normText, s.start, s.end).map((t) => t.lower))
+  );
+
+  const clauseAnalyses = clauses.map((seg, idx) =>
+    analyzeClause(seg, idx, sentenceSarcasmFlags[seg.sentenceIndex] ?? false)
+  );
+  const allTokens = clauses.flatMap((c) => c.tokens);
+  const overallThemes = detectThemes(allTokens);
+  const styleCues = computeStylisticCues(safeText, sentences, wordCount);
+  const entryProfile = extractPsycholinguisticProfile(allTokens.map((t) => t.lower));
+
+  // Aggregate clause scores + 3D VAD centroid with progression (0.95 -> 1.15) & contrastive multipliers
+  const totalScores = createZeroScores();
+  const clauseDominantEmotions = new Set<EmotionId>();
+  const everSuppressed = new Set<EmotionId>();
+  const everDirectPositive = new Set<EmotionId>();
+  let totalClauseArousalDelta = 0;
+  let entryVadV = 0;
+  let entryVadA = 0;
+  let entryVadD = 0;
+  let entryVadW = 0;
+
+  clauseAnalyses.forEach((ca, idx) => {
+    const progression =
+      clauseAnalyses.length <= 1 ? 1.0 : 0.95 + (0.2 * idx) / (clauseAnalyses.length - 1);
+    const factor = ca.weightMultiplier * progression;
+    const dom = dominantEmotionOfScores(ca.scores);
+    if (dom && dom.value >= 0.45) {
+      clauseDominantEmotions.add(dom.id);
+    }
+    for (const sup of ca.suppressed) {
+      everSuppressed.add(sup);
+    }
+    for (const ev of ca.evidence) {
+      if (!ev.fromNegation && ev.score >= 0.3) {
+        everDirectPositive.add(ev.emotion);
+      }
+    }
+    for (const id of EMOTION_IDS) {
+      totalScores[id] += ca.scores[id] * factor;
+    }
+    if (ca.vadWeight > 0) {
+      const vw = ca.vadWeight * factor;
+      entryVadV += ca.vad.valence * vw;
+      entryVadA += ca.vad.arousal * vw;
+      entryVadD += ca.vad.dominance * vw;
+      entryVadW += vw;
+    }
+    totalClauseArousalDelta += ca.arousalDelta;
+  });
+
+  // Emotions explicitly negated without contradicting direct affirmation elsewhere remain strictly suppressed
+  const globallySuppressed = new Set<EmotionId>();
+  for (const sup of everSuppressed) {
+    if (!everDirectPositive.has(sup)) {
+      globallySuppressed.add(sup);
+      totalScores[sup] = 0;
+    }
+  }
+
+  // Give explicitly voiced clause-dominant emotions a gentle salience boost so they
+  // are never crowded out of the top 4 by incidental secondary spillover.
+  for (const id of clauseDominantEmotions) {
+    if (totalScores[id] > 0 && !globallySuppressed.has(id)) {
+      totalScores[id] += 0.45;
+    }
+  }
+
+  // 3D VAD Manifold Disambiguation (separates high-dominance frustration from low-dominance anxiety/melancholy,
+  // and low-dominance vast wonder from high-dominance joy/excitement).
+  if (entryVadW > 0) {
+    const entryVad: VadVector = {
+      valence: clamp(entryVadV / entryVadW + entryProfile.appraisalValenceHint, -1, 1),
+      arousal: clamp(
+        entryVadA / entryVadW + entryProfile.appraisalArousalShift + styleCues.arousalShift * 0.5,
+        0,
+        1
+      ),
+      dominance: clamp(entryVadD / entryVadW + entryProfile.appraisalDominanceShift, 0, 1),
+    };
+    const vadResonance = computeVadResonance(entryVad);
+    for (const id of EMOTION_IDS) {
+      if (totalScores[id] > 0 && !globallySuppressed.has(id)) {
+        totalScores[id] *= 0.88 + 0.34 * vadResonance[id];
+      }
+    }
+  }
+
+  // Plutchik Emotion Dyads + LIWC/Appraisal compound refinement
+  applyPlutchikDyads(totalScores, entryProfile, globallySuppressed);
+
+  // Subtle stylistic nudges only when there is already emotional signal
+  const rawMaxBeforeStyle = Math.max(...EMOTION_IDS.map((id) => totalScores[id]));
+  if (rawMaxBeforeStyle >= 0.25) {
+    if (styleCues.excitementHint > 0 && !globallySuppressed.has('excitement') && (totalScores.excitement > 0 || totalScores.joy > 0)) {
+      totalScores.excitement += styleCues.excitementHint;
+    }
+    if (styleCues.anxietyHint > 0 && !globallySuppressed.has('anxiety') && (totalScores.anxiety > 0 || totalScores.frustration > 0)) {
+      totalScores.anxiety += styleCues.anxietyHint;
+    }
+    if (styleCues.pensiveHint > 0) {
+      if (totalScores.melancholy > 0 && !globallySuppressed.has('melancholy')) totalScores.melancholy += styleCues.pensiveHint;
+      else if (totalScores.nostalgia > 0 && !globallySuppressed.has('nostalgia')) totalScores.nostalgia += styleCues.pensiveHint;
+    }
+  }
+
+  const ranked = [...EMOTION_IDS]
+    .map((id) => ({ id, score: totalScores[id] }))
+    .sort((a, b) => b.score - a.score);
+
+  const topScore = ranked[0].score;
+  const isNeutral = topScore < 0.2;
+
+  if (isNeutral) {
+    const title = generateTitle([], [], overallThemes, false, seed, true);
+    const reflection = generateReflection([], [], overallThemes, false, seed, true);
+    return {
+      primary: 'calm',
+      emotions: [
+        {
+          id: 'calm',
+          label: EMOTION_LABELS.calm,
+          weight: 1,
+          intensity: 0.24,
+          headline: 'Unhurried stillness',
+          explanation: 'Your entry reads calm and matter of fact, leaving quiet breathing room on the page.',
+        },
+      ],
+      valence: 0.14,
+      arousal: roundTo(clamp(0.2 + styleCues.arousalShift, 0.08, 0.5), 4),
+      complexity: 0,
+      arc: [{ position: 0.5, emotion: 'calm', valence: 0.14, arousal: 0.2 }],
+      title,
+      reflection,
+      seed,
+      wordCount,
+    };
+  }
+
+  // Keep 1 to 4 meaningful emotions
+  const selectedRaw = ranked
+    .filter((item, idx) => idx === 0 || (item.score >= 0.22 && item.score >= topScore * 0.14))
+    .slice(0, 4);
+
+  const scoreSum = selectedRaw.reduce((acc, item) => acc + item.score, 0);
+
+  // Build arc first so copy generation knows if anxiety evolved into relief
+  const arc = buildArc(clauseAnalyses, selectedRaw[0].id, styleCues.arousalShift);
+  const hasPriorAnxietyRelief =
+    arc.length >= 2 &&
+    arc.slice(0, Math.ceil(arc.length / 2)).some((p) => p.emotion === 'anxiety') &&
+    (arc[arc.length - 1].emotion === 'calm' || arc[arc.length - 1].emotion === 'joy');
+
+  const quoteAssignments = assignQuotesForEmotions(
+    safeText,
+    selectedRaw.map((item) => item.id),
+    clauseAnalyses
+  );
+  const usedHeadlines = new Set<string>();
+
+  // Compute weights summing strictly to 1
+  const rawWeights = selectedRaw.map((item) => item.score / scoreSum);
+  const roundedWeights = rawWeights.map((w) => roundTo(w, 4));
+  const weightRemainder = roundTo(1 - roundedWeights.reduce((a, b) => a + b, 0), 4);
+  roundedWeights[0] = roundTo(roundedWeights[0] + weightRemainder, 4);
+
+  const emotions: EmotionScore[] = selectedRaw.map((item, idx) => {
+    const intensity = roundTo(clamp(1 - Math.exp(-item.score / 2.2), 0.16, 0.99), 4);
+    const assignedQuote = quoteAssignments.get(item.id);
+    const copy = chooseEmotionCopy(
+      item.id,
+      intensity,
+      allTokens,
+      clauseAnalyses,
+      overallThemes,
+      hasPriorAnxietyRelief,
+      usedHeadlines,
+      assignedQuote?.clauseIndex
+    );
+
+    const scoreObj: EmotionScore = {
+      id: item.id,
+      label: EMOTION_LABELS[item.id],
+      weight: roundedWeights[idx],
+      intensity,
+      headline: sanitizeNoDashes(copy.headline),
+      explanation: sanitizeNoDashes(copy.explanation),
+    };
+    if (assignedQuote?.quote) {
+      scoreObj.quote = assignedQuote.quote;
+    }
+    return scoreObj;
+  });
+
+  const primary = emotions[0].id;
+  const primaryIntensity = emotions[0].intensity;
+
+  // Valence (-1..1)
+  const rawValence = emotions.reduce((sum, e) => sum + EMOTION_PROFILES[e.id].valence * e.weight, 0);
+  const valence = roundTo(clamp(rawValence * (0.58 + 0.42 * primaryIntensity), -1, 1), 4);
+
+  // Arousal (0..1)
+  const rawArousal = emotions.reduce((sum, e) => sum + EMOTION_PROFILES[e.id].arousal * e.weight, 0);
+  const avgClauseArousal = clamp(totalClauseArousalDelta / Math.max(1, clauseAnalyses.length), -0.18, 0.22);
+  const intensityArousalPull = (primaryIntensity - 0.5) * 0.14;
+  const arousal = roundTo(
+    clamp(rawArousal + avgClauseArousal + styleCues.arousalShift + intensityArousalPull, 0.05, 0.98),
+    4
+  );
+
+  // Complexity (0..1) based on Shannon entropy + arc shift bonus
+  let entropy = 0;
+  if (emotions.length > 1) {
+    for (const e of emotions) {
+      if (e.weight > 0) {
+        entropy -= e.weight * Math.log(e.weight);
+      }
+    }
+    entropy /= Math.log(4);
+  }
+  const arcShiftBonus =
+    arc.length >= 2 && arc[0].emotion !== arc[arc.length - 1].emotion
+      ? clamp(Math.abs(arc[arc.length - 1].valence - arc[0].valence) * 0.22 + 0.08, 0.08, 0.24)
+      : 0;
+  const complexity = roundTo(clamp(entropy + arcShiftBonus, 0, 1), 4);
+
+  const title = generateTitle(emotions, arc, overallThemes, hasPriorAnxietyRelief, seed, false);
+  const reflection = generateReflection(emotions, arc, overallThemes, hasPriorAnxietyRelief, seed, false);
+
+  return {
+    primary,
+    emotions,
+    valence,
+    arousal,
+    complexity,
+    arc,
+    title,
+    reflection,
+    seed,
+    wordCount,
+  };
+}
