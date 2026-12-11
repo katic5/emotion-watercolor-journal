@@ -22,6 +22,7 @@ import {
   directComposition,
   evaluateKMChannel,
   evaluatePhysicalPigmentThickness,
+  exportPostcardDataUrl,
   getEmotionAmbientColors,
   getEmotionSwatchColor,
   getPaperField,
@@ -1747,5 +1748,138 @@ describe('v6 Emotional geometry (grief absence, interpenetrating tension, culmin
     expect(reflRegion.visualRationale).not.toContain(' – ');
     expect(evolvedPlan.flatWashes.some((w) => w.regionId === reflRegion.id)).toBe(true);
     expect(hitTestPaintedRegion(evolvedPlan.regions, reflRegion.bounds.cx, reflRegion.bounds.cy)).not.toBeNull();
+  });
+});
+
+describe('Dated postcard print-grade export & <5 MB adaptive JPEG size budget', () => {
+  it('exports 2400x3000 JPEG by default, steps down quality if oversized, and respects explicit png option', () => {
+    const createdCanvases: Array<{
+      width: number;
+      height: number;
+      toDataURL: ReturnType<typeof vi.fn>;
+      fillTextCalls: Array<{ text: string; font: string; fillStyle: string }>;
+    }> = [];
+    const origDocument = globalThis.document;
+
+    try {
+      (globalThis as unknown as { document: { createElement: (tag: string) => HTMLCanvasElement } }).document = {
+        createElement: (tag: string) => {
+          expect(tag).toBe('canvas');
+          const c = createMockCanvas(2400, 3000);
+          const fillTextCalls: Array<{ text: string; font: string; fillStyle: string }> = [];
+          const mockCtx = c.getContext('2d') as unknown as {
+            fillText: ReturnType<typeof vi.fn>;
+            font: string;
+            fillStyle: string;
+          };
+          mockCtx.fillText.mockImplementation((text: string) => {
+            fillTextCalls.push({ text, font: mockCtx.font, fillStyle: mockCtx.fillStyle });
+          });
+          const mockToDataUrl = vi.fn((mime?: string, quality?: number) => {
+            if (mime === 'image/png') {
+              return 'data:image/png;base64,AAAA';
+            }
+            // Simulate an oversized >4.5 MB payload at quality >= 0.90 to verify adaptive step-down!
+            if (typeof quality === 'number' && quality >= 0.9) {
+              return `data:image/jpeg;base64,${'A'.repeat(6_400_000)}`;
+            }
+            return `data:image/jpeg;base64,${'B'.repeat(1_800_000)}`;
+          });
+          (c as unknown as { toDataURL: typeof mockToDataUrl }).toDataURL = mockToDataUrl;
+          createdCanvases.push({
+            get width() {
+              return c.width;
+            },
+            get height() {
+              return c.height;
+            },
+            toDataURL: mockToDataUrl,
+            fillTextCalls,
+          });
+          return c;
+        },
+      };
+
+      const analysis = makeAnalysis({
+        primary: 'frustration',
+        primaryState: 'anger',
+        suggestedComposition: 'collision',
+        title: 'Crimson Heat Against Stone',
+        seed: 7171,
+      });
+
+      const jpegUrl = exportPostcardDataUrl(analysis, { dateLabel: 'December 11, 2026' });
+      expect(jpegUrl.startsWith('data:image/jpeg;base64,')).toBe(true);
+      const cardCanvas = createdCanvases[0];
+      expect(cardCanvas.width).toBe(2400);
+      expect(cardCanvas.height).toBe(3000);
+      // Verify crisp 60px #3b332c date typography is preserved untouched
+      const dateCall = cardCanvas.fillTextCalls.find((call) => call.text === 'December 11, 2026');
+      expect(dateCall).toBeDefined();
+      expect(dateCall!.font).toContain('60px');
+      expect(dateCall!.fillStyle).toBe('#3b332c');
+      // Verify adaptive step-down kicked in (0.93 -> 0.88) and stopped once strictly < 4.5 MB!
+      expect(cardCanvas.toDataURL).toHaveBeenCalledTimes(2);
+      expect(cardCanvas.toDataURL).toHaveBeenNthCalledWith(1, 'image/jpeg', 0.93);
+      expect(cardCanvas.toDataURL).toHaveBeenNthCalledWith(2, 'image/jpeg', 0.88);
+      const base64Body = jpegUrl.slice(jpegUrl.indexOf(',') + 1);
+      const decodedBytes = Math.floor((base64Body.length * 3) / 4);
+      expect(decodedBytes).toBeLessThan(5 * 1024 * 1024);
+
+      const pngUrl = exportPostcardDataUrl(analysis, { format: 'png' });
+      expect(pngUrl.startsWith('data:image/png;base64,')).toBe(true);
+    } finally {
+      (globalThis as unknown as { document: typeof origDocument }).document = origDocument;
+    }
+  });
+
+  it('keeps quality at 0.93 when already under budget and steps down through the full ladder for strict maxBytes', () => {
+    const origDocument = globalThis.document;
+    const toDataUrlSpies: Array<ReturnType<typeof vi.fn>> = [];
+
+    try {
+      let mode: 'compact' | 'strict-ladder' = 'compact';
+      (globalThis as unknown as { document: { createElement: (tag: string) => HTMLCanvasElement } }).document = {
+        createElement: () => {
+          const c = createMockCanvas(2400, 3000);
+          const mockToDataUrl = vi.fn((_mime?: string, quality?: number) => {
+            if (mode === 'compact') {
+              return `data:image/jpeg;base64,${'C'.repeat(2_000_000)}`; // 1.5 MB binary
+            }
+            // Exact boundary at 0.93..0.78 (>= 1,200,000 bytes), strictly below only at 0.72
+            const base64Len =
+              typeof quality === 'number' && quality <= 0.72 ? 1_200_000 : 1_600_000;
+            return `data:image/jpeg;base64,${'D'.repeat(base64Len)}`;
+          });
+          (c as unknown as { toDataURL: typeof mockToDataUrl }).toDataURL = mockToDataUrl;
+          toDataUrlSpies.push(mockToDataUrl);
+          return c;
+        },
+      };
+
+      const analysis = makeAnalysis({ title: 'Evening After Effort', seed: 7272 });
+
+      const compactUrl = exportPostcardDataUrl(analysis);
+      expect(compactUrl.startsWith('data:image/jpeg;base64,')).toBe(true);
+      expect(toDataUrlSpies[0]).toHaveBeenCalledTimes(1);
+      expect(toDataUrlSpies[0]).toHaveBeenCalledWith('image/jpeg', 0.93);
+
+      mode = 'strict-ladder';
+      toDataUrlSpies.length = 0;
+      const budgetBytes = 1_200_000;
+      const steppedUrl = exportPostcardDataUrl(analysis, { maxBytes: budgetBytes });
+      expect(steppedUrl.startsWith('data:image/jpeg;base64,')).toBe(true);
+      expect(toDataUrlSpies[0].mock.calls).toEqual([
+        ['image/jpeg', 0.93],
+        ['image/jpeg', 0.88],
+        ['image/jpeg', 0.84],
+        ['image/jpeg', 0.78],
+        ['image/jpeg', 0.72],
+      ]);
+      const base64 = steppedUrl.slice(steppedUrl.indexOf(',') + 1);
+      expect(Math.floor((base64.length * 3) / 4)).toBeLessThan(budgetBytes);
+    } finally {
+      (globalThis as unknown as { document: typeof origDocument }).document = origDocument;
+    }
   });
 });

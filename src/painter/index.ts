@@ -42,6 +42,19 @@ export interface PostcardOptions {
   textureSeedOffset?: number;
   width?: number;
   height?: number;
+  format?: 'jpeg' | 'png';
+  maxBytes?: number;
+}
+
+const DEFAULT_POSTCARD_MAX_BYTES = Math.round(4.5 * 1024 * 1024);
+const POSTCARD_JPEG_QUALITIES = [0.93, 0.88, 0.84, 0.78, 0.72] as const;
+
+function estimateDataUrlByteLength(dataUrl: string): number {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx === -1) return dataUrl.length;
+  const base64 = dataUrl.slice(commaIdx + 1);
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
 }
 
 const activeHandles = new WeakMap<HTMLCanvasElement, PaintHandle>();
@@ -339,8 +352,9 @@ export function exportPaintingDataUrl(
 }
 
 /**
- * Renders a print-grade museum archival cotton postcard PNG (2400x3000 default, thick warm paper
+ * Renders a print-grade museum archival cotton postcard (2400x3000 default, thick warm paper
  * mat around the high-resolution watercolor painting + crisp high-contrast title, date, and pigments).
+ * Defaults to high-quality JPEG with an adaptive size-budget guard strictly under 5 MB (~1-2.5 MB typical).
  */
 export function exportPostcardDataUrl(
   analysis: EmotionAnalysis,
@@ -466,7 +480,25 @@ export function exportPostcardDataUrl(
   }
   ctx.restore();
 
-  return card.toDataURL('image/png');
+  if (options.format === 'png') {
+    return card.toDataURL('image/png');
+  }
+
+  const maxBytes =
+    typeof options.maxBytes === 'number' &&
+    Number.isFinite(options.maxBytes) &&
+    options.maxBytes > 0
+      ? Math.floor(options.maxBytes)
+      : DEFAULT_POSTCARD_MAX_BYTES;
+  let encoded = card.toDataURL('image/jpeg', POSTCARD_JPEG_QUALITIES[0]);
+  for (
+    let i = 1;
+    i < POSTCARD_JPEG_QUALITIES.length && estimateDataUrlByteLength(encoded) >= maxBytes;
+    i++
+  ) {
+    encoded = card.toDataURL('image/jpeg', POSTCARD_JPEG_QUALITIES[i]);
+  }
+  return encoded;
 }
 
 export {

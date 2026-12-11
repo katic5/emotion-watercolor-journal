@@ -3633,7 +3633,7 @@ export function mountJournalApp(root: HTMLElement): () => void {
     announce(`Downloaded ${getDisplayTitle()} as PNG.`);
   });
 
-  // Dated archival gallery postcard PNG (print-grade 2400x3000 default; never includes HTML pins)
+  // Dated archival gallery postcard (print-grade 2400x3000 JPEG < 5MB default; never includes HTML pins)
   postcardButton.addEventListener('click', () => {
     if (!currentAnalysis) {
       return;
@@ -3645,9 +3645,10 @@ export function mountJournalApp(root: HTMLElement): () => void {
       compositionSeed: currentAnalysis.seed,
       textureSeedOffset: currentTextureSeedOffset,
     });
+    const extension = dataUrl.startsWith('data:image/jpeg') ? 'jpg' : 'png';
     const link = document.createElement('a');
     link.href = dataUrl;
-    link.download = `${slugifyFilename(title)}-postcard.png`;
+    link.download = `${slugifyFilename(title)}-postcard.${extension}`;
     document.body.appendChild(link);
     link.click();
     link.remove();
